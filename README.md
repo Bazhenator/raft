@@ -37,9 +37,27 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
     -heartbeat 150ms   -election-min 600ms   -election-max 1200ms   -verbose
     (в статье: 150–300ms)
 
-## Файлы
+## Структура
 
-- msgs.go      — структуры RPC и статуса
-- cluster.go   — состояние узла, выборы, heartbeat, обработчики RequestVote/AppendEntries
-- server.go    — HTTP-маршруты: /raft/*, /status, /cluster, /admin/*
-- main.go      — флаги, запуск кластера
+Слои зависят только сверху вниз: transport -> raft (логика) -> storage (данные); models и config общие.
+
+    cmd/
+      main.go                  — запуск: флаги -> кластер -> узлы -> ожидание Ctrl+C -> остановка
+      init.go                  — mustParseFlags, mustInitCluster, mustInitApps, printBanner
+    internal/
+      config/config.go         — Config узла, Timing (таймауты), разбор -cluster / -local
+      models/                  — чистые структуры данных: RPC, LogEntry, ответы /status и /cluster
+      storage/memory.go        — слой данных: currentTerm, votedFor, log[] (пока в памяти)
+      raft/                    — слой логики, про HTTP ничего не знает
+        node.go                — Node, конструктор, переходы Follower/Leader, таймер выборов
+        election.go            — выборы (§5.2)
+        heartbeat.go           — heartbeat лидера и CheckQuorum
+        rpc.go                 — обработка RequestVote / AppendEntries на получателе
+        admin.go               — Pause / Resume (имитация падения)
+        status.go              — Status / ClusterStatus
+        deps.go                — интерфейсы Transport и Storage, которые нужны логике
+      transport/httptransport/ — транспортный слой
+        server.go              — HTTP-сервер узла
+        handlers.go            — маршруты: HTTP <-> вызовы логики
+        respond.go             — JSON-ответы, 503 для паузы
+        client.go              — HTTP-клиент к другим узлам (реализует raft.Transport)
