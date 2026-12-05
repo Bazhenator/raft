@@ -10,6 +10,7 @@ import (
 
 	"github.com/Bazhenator/raft/internal/config"
 	"github.com/Bazhenator/raft/internal/raft"
+	"github.com/Bazhenator/raft/internal/statemachine"
 	"github.com/Bazhenator/raft/internal/storage"
 	"github.com/Bazhenator/raft/internal/transport/httptransport"
 )
@@ -88,7 +89,7 @@ func mustInitApps(cluster config.Cluster, ids []int, f flags) []app {
 		}
 
 		logger := log.New(os.Stdout, fmt.Sprintf("[node %d] ", id), log.Ltime|log.Lmicroseconds)
-		node := raft.NewNode(cfg, storage.NewMemory(), client, logger)
+		node := raft.NewNode(cfg, storage.NewMemory(), statemachine.NewKV(), client, logger)
 		server := httptransport.NewServer(cfg.Addr, node, logger)
 
 		if err := server.Start(); err != nil {
@@ -107,6 +108,7 @@ func printBanner(cluster config.Cluster, ids []int) {
 
 	first := cluster[ids[0]]
 	fmt.Printf("  notes:    curl http://%s/cluster\n", first)
+	fmt.Printf("  command:  curl -d 'SET x 1' http://<leader>/command   (log: /log, data: /kv)\n")
 	fmt.Printf("  «failing»: curl -X POST http://%s/admin/pause   (continuing: /admin/resume)\n\n", first)
 }
 

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/Bazhenator/raft/internal/models"
 )
@@ -18,8 +19,17 @@ type Node interface {
 	Status() models.Status
 	ClusterStatus() models.ClusterStatus
 
+	Submit(command string) (models.CommandResponse, error)
+	Log() models.LogView
+	StateMachine() map[string]string
+
 	Pause() bool
 	Resume() bool
+	Experiments() models.Experiments
+	SetExperiments(models.ExperimentsPatch) (models.Experiments, error)
+	Block(peer int) error
+	Unblock(peer int) error
+	SetDelay(peer int, d time.Duration) error
 }
 
 // Server is the HTTP server of one node.

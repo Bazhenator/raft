@@ -1,6 +1,9 @@
-// Package storage is the data layer of a Raft node.
-// For now it lives in memory only. Keeping it behind this type means that
-// writing it to disk later touches only this package.
+// Package storage is the data layer of a Raft node: the state that
+// paper calls "persistent" (currentTerm, votedFor, log[]).
+//
+// By the course requirements the log is in-memory only: nothing is ever
+// written to disk, so after a process restart the node starts with an empty log.
+// The rest of the code sees it only through raft.Storage.
 package storage
 
 import "github.com/Bazhenator/raft/internal/models"
@@ -8,7 +11,7 @@ import "github.com/Bazhenator/raft/internal/models"
 // NoVote is votedFor when the node hasn't voted in the current term.
 const NoVote = -1
 
-// Memory keeps the persistent Raft state in memory.
+// Memory keeps currentTerm, votedFor and the log in memory (no disk).
 // It is NOT safe for concurrent use: the caller (raft.Node) holds its own mutex.
 type Memory struct {
 	currentTerm int

@@ -9,12 +9,17 @@ type Status struct {
 	LeaderID    *int   `json:"leader_id"`
 	VotedFor    *int   `json:"voted_for"`
 	CommitIndex int    `json:"commit_index"`
+	LastApplied int    `json:"last_applied"`
 	LogLength   int    `json:"log_length"`
+	LastLogTerm int    `json:"last_log_term"`
 	Peers       []int  `json:"peers"`
 	Paused      bool   `json:"paused"`
 	UptimeSec   int    `json:"uptime_sec"`
 
 	ElectionTimeout *int64 `json:"election_timeout,omitempty"`
+
+	Replication []PeerProgress `json:"replication,omitempty"` // leader only
+	Experiments *Experiments   `json:"experiments,omitempty"` // only if something is switched
 }
 
 // ClusterNode is one node in the GET /cluster response.

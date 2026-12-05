@@ -21,6 +21,7 @@ func (n *Node) Status() models.Status {
 		State:       n.state.String(),
 		Term:        n.store.CurrentTerm(),
 		CommitIndex: n.commitIndex,
+		LastApplied: n.lastApplied,
 		LogLength:   n.store.LastIndex(),
 		Paused:      n.paused,
 		UptimeSec:   int(time.Since(n.startedAt).Seconds()),
@@ -28,6 +29,7 @@ func (n *Node) Status() models.Status {
 	if n.paused {
 		s.State = "Stopped"
 	}
+	_, s.LastLogTerm = n.store.LastLogInfo()
 
 	if n.leaderID != noLeader {
 		v := n.leaderID
@@ -48,7 +50,42 @@ func (n *Node) Status() models.Status {
 		ms = max(ms, 0)
 		s.ElectionTimeout = &ms
 	}
+
+	if !n.paused && n.state == Leader {
+		for _, id := range s.Peers {
+			s.Replication = append(s.Replication, models.PeerProgress{
+				ID: id, NextIndex: n.nextIndex[id], MatchIndex: n.matchIndex[id],
+			})
+		}
+	}
+
+	if e := n.experimentsLocked(); !e.IsDefault() {
+		s.Experiments = &e
+	}
 	return s
+}
+
+// Log returns the whole log with commit/apply marks for GET /log.
+func (n *Node) Log() models.LogView {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	v := models.LogView{CommitIndex: n.commitIndex, LastApplied: n.lastApplied, Entries: []models.LogEntryView{}}
+	for i, e := range n.store.EntriesFrom(1) {
+		idx := i + 1
+		v.Entries = append(v.Entries, models.LogEntryView{
+			Index: idx, Term: e.Term, Command: e.Command,
+			Committed: idx <= n.commitIndex, Applied: idx <= n.lastApplied,
+		})
+	}
+	return v
+}
+
+// StateMachine returns a copy of the state machine data for GET /kv.
+func (n *Node) StateMachine() map[string]string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.sm.Snapshot()
 }
 
 // ClusterStatus asks all nodes for their status and collects statistics.

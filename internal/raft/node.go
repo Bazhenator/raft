@@ -1,22 +1,19 @@
 // Package raft is the logic layer: node state machine, leader election,
-// heartbeats and RPC handling.
-// It knows nothing about HTTP: it talks to peers through Transport and keeps
-// its persistent state in Storage.
+// log replication and RPC handling (Ongaro & Ousterhout, §5).
+// It knows nothing about HTTP: it talks to peers through Transport, keeps
+// its Raft state (in memory) in Storage and applies committed commands to StateMachine.
 package raft
 
 import (
-	"errors"
 	"log"
 	"math/rand"
 	"sync"
 	"time"
 
 	"github.com/Bazhenator/raft/internal/config"
+	"github.com/Bazhenator/raft/internal/models"
 	"github.com/Bazhenator/raft/internal/storage"
 )
-
-// ErrNodeDown is returned by RPC handlers while the node is paused (failure simulation).
-var ErrNodeDown = errors.New("node is down")
 
 const noLeader = -1
 
@@ -28,13 +25,20 @@ type Node struct {
 	transport Transport
 	stop      chan struct{}
 
-	// Persistent: currentTerm, votedFor, log
+	// "Persistent" state of the paper: currentTerm, votedFor, log.
+	// Here it is kept in memory only (storage.Memory), nothing is written to disk.
 	store Storage
 
-	// Volatile
+	// Volatile, all nodes
 	commitIndex int
+	lastApplied int
 	state       State
 	leaderID    int
+	sm          StateMachine
+
+	// Volatile, leader only (reinitialized after election)
+	nextIndex  map[int]int // next log index to send to each peer
+	matchIndex map[int]int // highest log index known to be replicated on each peer
 
 	// Service
 	electionDeadline time.Time
@@ -43,19 +47,31 @@ type Node struct {
 	votes            int               // votes got in the current election (candidate only)
 	noLeaderRounds   int               // elections started since the node last saw a leader
 	lastAck          map[int]time.Time // leader only: last successful RPC reply from each peer
+	waiters          map[int]waiter    // leader only: POST /command calls waiting for their index
+	exp              models.Experiments
+	blocked          map[int]bool          // peers with cut link (experiments)
+	delays           map[int]time.Duration // leader: entries to these peers go late (experiments)
+	delayedInFlight  map[int]bool          // leader: a delayed AppendEntries to this peer is on its way
 }
 
 // NewNode creates a new instance of Node.
-func NewNode(cfg config.Config, store Storage, transport Transport, logger *log.Logger) *Node {
+func NewNode(cfg config.Config, store Storage, sm StateMachine, transport Transport, logger *log.Logger) *Node {
 	n := &Node{
 		cfg:       cfg,
 		logger:    logger,
 		transport: transport,
 		store:     store,
+		sm:        sm,
 		stop:      make(chan struct{}),
 		leaderID:  noLeader,
 		state:     Follower,
 		startedAt: time.Now(),
+		waiters:   map[int]waiter{},
+		exp:       models.DefaultExperiments(),
+		blocked:   map[int]bool{},
+		delays:    map[int]time.Duration{},
+
+		delayedInFlight: map[int]bool{},
 	}
 
 	n.mu.Lock()
@@ -111,6 +127,14 @@ func (n *Node) becomeLeaderLocked() {
 	now := time.Now()
 	for id := range n.cfg.Peers {
 		n.lastAck[id] = now
+	}
+
+	// §5.3: nextIndex = leader's last index + 1, matchIndex = 0
+	n.nextIndex = make(map[int]int, len(n.cfg.Peers))
+	n.matchIndex = make(map[int]int, len(n.cfg.Peers))
+	for id := range n.cfg.Peers {
+		n.nextIndex[id] = n.store.LastIndex() + 1
+		n.matchIndex[id] = 0
 	}
 
 	go n.heartbeatLoop(n.store.CurrentTerm())

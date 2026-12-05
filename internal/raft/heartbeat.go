@@ -2,11 +2,14 @@ package raft
 
 import (
 	"time"
-
-	"github.com/Bazhenator/raft/internal/models"
 )
 
-// Leader side: heartbeats and CheckQuorum.
+// Leader side: replication loop (heartbeats are AppendEntries too) and CheckQuorum.
+//
+// The loop is driven ONLY by its ticker. The client API (Submit) never wakes it:
+// a new command just lies in the leader's log until the next tick sends it
+// (lazy replication). One tick = one AppendEntries per peer with everything that
+// peer is missing, so commands that arrived between ticks go out in one batch.
 
 func (n *Node) heartbeatLoop(term int) {
 	t := time.NewTicker(n.cfg.HeartbeatInterval)
@@ -24,7 +27,8 @@ func (n *Node) heartbeatLoop(term int) {
 	}
 }
 
-// sendHeartbeats returns false, if node isn't leader in this term anymore.
+// sendHeartbeats sends AppendEntries to every peer: empty for up-to-date peers,
+// with missing entries for lagging ones. Returns false, if node isn't leader in this term anymore.
 func (n *Node) sendHeartbeats(term int) bool {
 	n.mu.Lock()
 	if n.paused || n.state != Leader || n.store.CurrentTerm() != term {
@@ -44,11 +48,14 @@ func (n *Node) sendHeartbeats(term int) bool {
 		return false
 	}
 
-	lastIdx, lastTerm := n.store.LastLogInfo()
-	args := models.AppendEntriesArgs{
-		Term: term, LeaderID: n.cfg.ID,
-		PrevLogIndex: lastIdx, PrevLogTerm: lastTerm,
-		LeaderCommit: n.commitIndex,
+	// Commit step of the tick. Usually commitIndex moves when followers' replies come
+	// (replicateTo); here it covers the cases with nobody to reply: a cluster of one
+	// node and the commit=local experiment.
+	n.advanceCommitLocked()
+
+	reqs := make([]appendRequest, 0, len(n.cfg.Peers))
+	for id, addr := range n.reachablePeersLocked() {
+		reqs = append(reqs, n.appendRequestsLocked(id, addr)...)
 	}
 
 	n.mu.Unlock()
@@ -57,31 +64,11 @@ func (n *Node) sendHeartbeats(term int) bool {
 		n.logf("send heartbeat (term %d)", term)
 	}
 
-	for id, addr := range n.cfg.Peers {
-		go n.sendHeartbeat(id, addr, args)
+	for _, r := range reqs {
+		go n.replicateTo(r)
 	}
 
 	return true
-}
-
-func (n *Node) sendHeartbeat(id int, addr string, args models.AppendEntriesArgs) {
-	reply, err := n.transport.AppendEntries(addr, args)
-	if err != nil {
-		return
-	}
-
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if reply.Term > n.store.CurrentTerm() {
-		n.logf("node %d has bigger term %d -> LEADER transforms to FOLLOWER", id, reply.Term)
-		n.becomeFollowerLocked(reply.Term)
-		n.leaderID = noLeader
-	}
-
-	if n.state == Leader && n.store.CurrentTerm() == args.Term {
-		n.lastAck[id] = time.Now()
-	}
 }
 
 // reachableLocked counts nodes (including the leader itself) which answered

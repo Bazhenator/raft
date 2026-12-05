@@ -28,3 +28,10 @@ type Storage interface {
 	TruncateFrom(index int)
 	Append(entries ...models.LogEntry)
 }
+
+// StateMachine is what committed commands are applied to. Implemented by statemachine.KV.
+// Not safe for concurrent use: Node calls it under n.mu.
+type StateMachine interface {
+	Apply(command string) string
+	Snapshot() map[string]string
+}

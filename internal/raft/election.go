@@ -6,7 +6,7 @@ import (
 	"github.com/Bazhenator/raft/internal/models"
 )
 
-// Leader's election.
+// Leader's election (§5.2).
 
 func (n *Node) electionLoop() {
 	t := time.NewTicker(10 * time.Millisecond)
@@ -47,6 +47,14 @@ func (n *Node) tryStartElection() {
 	lastIdx, lastTerm := n.store.LastLogInfo()
 	n.votes = 1
 	n.logf("election timeout -> CANDIDATE, term %d, asking for votes (need %d from %d)", term, total/2+1, total)
+
+	// Cluster of one node: own vote is already the majority
+	if n.votes*2 > total {
+		n.becomeLeaderLocked()
+		n.mu.Unlock()
+		return
+	}
+	peers := n.reachablePeersLocked()
 	n.mu.Unlock()
 
 	args := models.RequestVoteArgs{
@@ -56,7 +64,7 @@ func (n *Node) tryStartElection() {
 		LastLogTerm:  lastTerm,
 	}
 
-	for id, addr := range n.cfg.Peers {
+	for id, addr := range peers {
 		go n.requestVote(id, addr, args, total)
 	}
 }

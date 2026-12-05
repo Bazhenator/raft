@@ -1,3 +1,5 @@
+// Package config describes a node's configuration and how the cluster
+// membership is built from command-line input.
 package config
 
 import (
@@ -15,7 +17,7 @@ type Timing struct {
 	ElectionTimeoutMax time.Duration
 }
 
-// Validate checks broadcastTime << electionTimeout
+// Validate checks broadcastTime << electionTimeout (§5.6).
 func (t Timing) Validate() error {
 	if t.ElectionTimeoutMax < t.ElectionTimeoutMin || t.ElectionTimeoutMin <= 2*t.HeartbeatInterval {
 		return errors.New("need: election-min > 2*heartbeat && election-max >= election-min (broadcastTime << electionTimeout)")
@@ -46,20 +48,12 @@ func (c Cluster) NodeConfig(id int, timing Timing, verbose bool) (Config, error)
 		return Config{}, fmt.Errorf("id %d is absent in -cluster", id)
 	}
 
-	cfg := Config{
-		Timing: timing, 
-		ID: id, 
-		Addr: addr, 
-		Verbose: verbose, 
-		Peers: map[int]string{},
-	}
-
+	cfg := Config{Timing: timing, ID: id, Addr: addr, Verbose: verbose, Peers: map[int]string{}}
 	for pid, paddr := range c {
 		if pid != id {
 			cfg.Peers[pid] = paddr
 		}
 	}
-	
 	return cfg, nil
 }
 

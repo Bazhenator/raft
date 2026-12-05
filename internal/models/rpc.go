@@ -1,6 +1,6 @@
 package models
 
-// RequestVoteArgs is the RequestVote RPC request.
+// RequestVoteArgs is the RequestVote RPC request (§5.2).
 type RequestVoteArgs struct {
 	Term         int `json:"term"`
 	CandidateID  int `json:"candidate_id"`
@@ -28,4 +28,8 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int  `json:"term"`
 	Success bool `json:"success"`
+
+	// ConflictIndex is a hint for the leader when Success is false:
+	// the nextIndex to try for this follower (0 if the leader is outdated).
+	ConflictIndex int `json:"conflict_index,omitempty"`
 }
