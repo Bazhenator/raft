@@ -1,0 +1,515 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Raft: реплицируемая хэш-таблица",
+    "version": "3.0.0",
+    "description": "Клиентское API (по `client_openapi.json`). Запрос можно слать на **любой** узел — follower сам перешлёт его лидеру. Узел выбирается в списке **Servers** выше.\n\nЗапись `POST /query` отвечает после коммита большинством. Чтение `GET /query` линеаризуемое (ReadIndex): видит все завершённые записи.\n\nРучки в разделе **debug** — для демонстрации, их нет в спецификации преподавателя."
+  },
+  "tags": [
+    {
+      "name": "client",
+      "description": "Клиентское API из спецификации"
+    },
+    {
+      "name": "debug",
+      "description": "Состояние узла и кластера, имитация падения"
+    }
+  ],
+  "paths": {
+    "/query": {
+      "post": {
+        "tags": [
+          "client"
+        ],
+        "summary": "Записать значение",
+        "operationId": "post_query_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HashtablePostInput"
+              },
+              "examples": {
+                "a_number": {
+                  "summary": "число",
+                  "value": {
+                    "key": "x",
+                    "value": 1
+                  }
+                },
+                "b_string": {
+                  "summary": "строка",
+                  "value": {
+                    "key": "name",
+                    "value": "Соня"
+                  }
+                },
+                "c_object": {
+                  "summary": "объект",
+                  "value": {
+                    "key": "cfg",
+                    "value": {
+                      "replicas": 3,
+                      "tags": [
+                        "raft",
+                        "go"
+                      ]
+                    }
+                  }
+                },
+                "d_null": {
+                  "summary": "null",
+                  "value": {
+                    "key": "x",
+                    "value": null
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Закоммичено большинством и применено",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashtablePostOutput"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Запись перезаписал новый лидер, команда потеряна — повторите её.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "entry overwritten by another leader: entry 3 is lost, retry the command"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Узел не смог переслать запрос лидеру.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "leader 127.0.0.1:8001 is unavailable"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Лидера сейчас нет (идут выборы) или узел на паузе. Повторите позже.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "not a leader, leader is unknown"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Нет большинства: запись не закоммитилась (или чтение не подтвердилось) за ~2.3 с. Запись остаётся в логе лидера.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "timeout: entry 3 not committed within 2.3s (no majority?), it stays in the leader's log"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "client"
+        ],
+        "summary": "Прочитать значение",
+        "operationId": "get_query_get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Ключ в хэш-таблице",
+              "title": "Key"
+            },
+            "description": "Ключ в хэш-таблице",
+            "example": "x"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Значение (null, если ключа нет)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashtablePostOutput"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Узел не смог переслать запрос лидеру.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "leader 127.0.0.1:8001 is unavailable"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Лидера сейчас нет (идут выборы) или узел на паузе. Повторите позже.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "not a leader, leader is unknown"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Нет большинства: запись не закоммитилась (или чтение не подтвердилось) за ~2.3 с. Запись остаётся в логе лидера.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                },
+                "example": {
+                  "detail": "timeout: entry 3 not committed within 2.3s (no majority?), it stays in the leader's log"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/log": {
+      "get": {
+        "tags": [
+          "client"
+        ],
+        "summary": "Команды из лога узла",
+        "operationId": "get_log_log_get",
+        "description": "Отдаёт список всех пользовательских команд (HashtablePost) из raft-лога **этого** узла, в порядке их индекса в логе. Служебные NoOp-записи (добавляются лидером сразу после избрания) в список не включаются. Запрос не пересылается лидеру: так удобно сравнивать узлы.",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HashtablePostOutput"
+                  },
+                  "type": "array",
+                  "title": "Response Get Log Log Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/raft/log": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Весь raft-лог узла",
+        "description": "index, term, type (command / noop), committed, applied по каждой записи.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/kv": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Вся хэш-таблица узла",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Состояние узла",
+        "description": "state, term, leader_id, commit_index, last_applied; у лидера ещё next/match по followers.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/cluster": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Сводка по кластеру",
+        "description": "Кто лидер, есть ли кворум, статус каждого узла.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/pause": {
+      "post": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Уронить узел",
+        "description": "Узел перестаёт отвечать на RPC и не участвует в выборах. Лог при этом не стирается.",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "409": {
+            "description": "Уже на паузе"
+          }
+        }
+      }
+    },
+    "/admin/resume": {
+      "post": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Поднять узел",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "409": {
+            "description": "Не на паузе"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HashtablePostInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "additionalProperties": true,
+                "type": "object"
+              }
+            ],
+            "title": "Value",
+            "nullable": true,
+            "description": "Любой JSON: строка, число, массив, объект или null"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "value"
+        ],
+        "title": "HashtablePostInput"
+      },
+      "HashtablePostOutput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "additionalProperties": true,
+                "type": "object"
+              }
+            ],
+            "title": "Value",
+            "nullable": true,
+            "description": "Любой JSON: строка, число, массив, объект или null"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "value"
+        ],
+        "title": "HashtablePostOutput",
+        "description": "Ответ на чтение ключа и элемент списка лога (GET /query, GET /log)."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "Detail": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "Detail",
+        "description": "Ошибка вне спецификации (503/504/409/502)."
+      }
+    }
+  }
+}

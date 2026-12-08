@@ -2,6 +2,7 @@ package httptransport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -19,9 +20,7 @@ type Node interface {
 	Status() models.Status
 	ClusterStatus() models.ClusterStatus
 
-	Submit(command string) (models.CommandResponse, error)
 	Log() models.LogView
-	StateMachine() map[string]string
 
 	Pause() bool
 	Resume() bool
@@ -32,6 +31,28 @@ type Node interface {
 	SetDelay(peer int, d time.Duration) error
 }
 
+// Hashtable is the client API of the node (implemented by *service.Hashtable).
+type Hashtable interface {
+	Put(models.KeyValue) (models.KeyValue, error)
+	Get(key string) (models.KeyValue, error)
+	Log() []models.KeyValue
+	Snapshot() map[string]json.RawMessage
+}
+
+// forwardTimeout bounds a client request forwarded from a follower to the leader:
+// the leader may wait for commit up to a few seconds.
+const forwardTimeout = 10 * time.Second
+
+// ServerConfig says where a node's HTTP server listens and what the cluster looks like.
+type ServerConfig struct {
+	ID int
+	// Listen is the address to bind, e.g. "127.0.0.1:8001" or "0.0.0.0:8001"
+	// (the second one opens the node to the local network for a demo).
+	Listen string
+	// Nodes is the whole cluster: id -> host:port. Swagger UI offers each node as a server.
+	Nodes map[int]string
+}
+
 // Server is the HTTP server of one node.
 type Server struct {
 	addr   string
@@ -39,12 +60,17 @@ type Server struct {
 	logger *log.Logger
 }
 
-// NewServer creates a server for node on addr. Call Start to begin serving.
-func NewServer(addr string, node Node, logger *log.Logger) *Server {
-	h := &handlers{node: node}
+// NewServer creates a server for node and its client API. Call Start to begin serving.
+func NewServer(cfg ServerConfig, node Node, ht Hashtable, logger *log.Logger) *Server {
+	h := &handlers{
+		node:      node,
+		ht:        ht,
+		forwarder: &http.Client{Timeout: forwardTimeout},
+		docs:      newAPIDocs(cfg.ID, cfg.Nodes),
+	}
 	return &Server{
-		addr:   addr,
-		srv:    &http.Server{Handler: h.routes()},
+		addr:   cfg.Listen,
+		srv:    &http.Server{Handler: withCORS(h.routes())},
 		logger: logger,
 	}
 }

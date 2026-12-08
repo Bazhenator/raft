@@ -3,7 +3,6 @@ package httptransport
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/Bazhenator/raft/internal/raft"
@@ -40,12 +39,6 @@ func writeAdminError(w http.ResponseWriter, err error) {
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
 	}
-}
-
-// readBody reads a small plain-text body.
-func readBody(r *http.Request) (string, error) {
-	b, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-	return string(b), err
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {

@@ -65,7 +65,7 @@ func (n *Node) Status() models.Status {
 	return s
 }
 
-// Log returns the whole log with commit/apply marks for GET /log.
+// Log returns the whole log with commit/apply marks for GET /raft/log (debug view).
 func (n *Node) Log() models.LogView {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -74,18 +74,18 @@ func (n *Node) Log() models.LogView {
 	for i, e := range n.store.EntriesFrom(1) {
 		idx := i + 1
 		v.Entries = append(v.Entries, models.LogEntryView{
-			Index: idx, Term: e.Term, Command: e.Command,
+			Index: idx, Term: e.Term, Type: e.Type, Command: e.Command,
 			Committed: idx <= n.commitIndex, Applied: idx <= n.lastApplied,
 		})
 	}
 	return v
 }
 
-// StateMachine returns a copy of the state machine data for GET /kv.
-func (n *Node) StateMachine() map[string]string {
+// LogEntries returns a copy of this node's whole log (index 1..last), committed or not.
+func (n *Node) LogEntries() []models.LogEntry {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.sm.Snapshot()
+	return n.store.EntriesFrom(1)
 }
 
 // ClusterStatus asks all nodes for their status and collects statistics.

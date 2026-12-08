@@ -9,29 +9,30 @@ import (
 // Log replication, leader side (§5.3, §5.4.2).
 
 type appendRequest struct {
-	id    int
-	addr  string
-	args  models.AppendEntriesArgs
-	delay time.Duration // experiment: wait this long before sending
+	id     int
+	addr   string
+	args   models.AppendEntriesArgs
+	delay  time.Duration // experiment: wait this long before sending
+	sentAt time.Time     // when the tick built it; a reply confirms leadership as of this moment
 }
 
 // appendRequestsLocked builds what to send to one peer on this tick.
 // Normally it is one AppendEntries. With a delay experiment on that peer, entries go
 // in a separate late request, and an empty heartbeat goes now, so the follower still
 // hears the leader and doesn't start an election.
-func (n *Node) appendRequestsLocked(id int, addr string) []appendRequest {
+func (n *Node) appendRequestsLocked(id int, addr string, now time.Time) []appendRequest {
 	args := n.appendArgsLocked(id)
 	d := n.delays[id]
 	if d <= 0 || len(args.Entries) == 0 {
-		return []appendRequest{{id: id, addr: addr, args: args}}
+		return []appendRequest{{id: id, addr: addr, args: args, sentAt: now}}
 	}
 
 	hb := args
 	hb.Entries = nil
-	reqs := []appendRequest{{id: id, addr: addr, args: hb}}
+	reqs := []appendRequest{{id: id, addr: addr, args: hb, sentAt: now}}
 	if !n.delayedInFlight[id] { // one late request at a time, not one per tick
 		n.delayedInFlight[id] = true
-		reqs = append(reqs, appendRequest{id: id, addr: addr, args: args, delay: d})
+		reqs = append(reqs, appendRequest{id: id, addr: addr, args: args, delay: d, sentAt: now})
 	}
 	return reqs
 }
@@ -87,7 +88,12 @@ func (n *Node) replicateTo(r appendRequest) {
 	if n.state != Leader || n.store.CurrentTerm() != r.args.Term {
 		return
 	}
+	// Any answer in our term (success or not) means the peer still follows us.
 	n.lastAck[r.id] = time.Now()
+	if r.sentAt.After(n.ackedSentAt[r.id]) {
+		n.ackedSentAt[r.id] = r.sentAt
+	}
+	defer n.serveReadsLocked()
 
 	if reply.Success {
 		match := r.args.PrevLogIndex + len(r.args.Entries)

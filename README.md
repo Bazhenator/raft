@@ -4,7 +4,8 @@ NSU, Distributed systems, 2026: Consensus algorithm
 now available: 
 - Leader's election
 - REST status collecting
-- Log replication: client commands, nextIndex/matchIndex, commit rule, state machine (KV)
+- Log replication: nextIndex/matchIndex, commit rule, no-op on election, state machine (hash table)
+- Client API (client_openapi.json): POST/GET /query, GET /log; linearizable reads (ReadIndex), forwarding to the leader
 - Experiment switches in /admin
 
 ## Fast start
@@ -22,20 +23,39 @@ now available:
 Prettifier: `curl -s localhost:8002/cluster | jq`.
 Убить кворум (уронить 3 из 5 узлов) -> лидера не будет.
 
-## Репликация лога
+## Клиентское API (этап 3, `client_openapi.json`)
 
-Команды для state machine (простое KV): `SET key value`, `GET key`, `DEL key`.
+Реплицируемая хэш-таблица: ключ — строка, значение — любой JSON (строка, число, массив, объект, null).
+Запрос можно слать на **любой** узел: follower сам перешлёт его лидеру.
 
-    curl -d 'SET x 1' localhost:8001/command     # на лидере: 200 {"index","term","committed":true,"result"}
-                                                 # на follower: 409 {"leader_id","leader_addr"}
-                                                 # не закоммитилось за 2 с: 202 {"committed":false}
-    curl localhost:8001/log                      # лог узла: index, term, command, committed, applied
-    curl localhost:8001/kv                       # содержимое state machine
-    curl localhost:8001/status                   # + last_applied, last_log_term, у лидера replication (next/match)
+    curl -d '{"key":"x","value":1}' localhost:8001/query          # запись: 200 {"key":"x","value":1} после коммита
+    curl 'localhost:8001/query?key=x'                             # чтение: 200 {"key":"x","value":1} (нет ключа -> value null)
+    curl localhost:8001/log                                       # команды из лога ЭТОГО узла: [{"key","value"}, ...], без no-op
+    curl -d '{"key":"x"}' localhost:8001/query                    # 422 {"detail":[{"loc":["body","value"],"type":"missing",...}]}
+
+Ошибки вне спецификации: 503 — лидера сейчас нет (выборы) или узел на паузе; 504 — запись не закоммитилась
+за ~2.3 с (нет большинства), она остаётся в логе лидера; 409 — запись перезаписал другой лидер, повторить.
+
+**Swagger UI:** `http://localhost:8001/docs` (на любом узле). Сверху в списке **Servers** выбирается узел, кнопка
+**Try it out → Execute** отправляет запрос. Всё встроено в бинарник, интернет не нужен.
+
+**Демонстрация с чужих устройств** (одна Wi-Fi сеть):
+
+    go run ./cmd -local 3 -bind 0.0.0.0
+
+В баннере появятся адреса вида `http://192.168.1.5:8001/docs`, их можно открыть с телефона или ноутбука одногруппника.
+Подробнее и что делать, если не открывается: `docs/klientskoe-api.md`, раздел «Swagger и демонстрация».
+
+Отладочные ручки: `GET /raft/log` (лог узла: index, term, type, command, committed, applied), `GET /kv` (вся таблица узла).
+
+Подробно, как устроено (слои, ReadIndex, no-op, пересылка): `docs/klientskoe-api.md`.
 
 Правило коммита (§5.3, §5.4.2): лидер двигает commitIndex на N, если N есть у большинства
-(matchIndex) и log[N].term == currentTerm. Записи прошлых термов коммитятся только косвенно,
-вместе с новой записью текущего терма (no-op при избрании не добавляется).
+(matchIndex) и log[N].term == currentTerm. Новый лидер сразу дописывает пустую запись no-op (индекс 1 в новом
+кластере): когда она закоммичена, закоммичено и всё, что было до неё.
+
+> Сценарии ниже написаны на этапе 2. Из-за no-op индексы записей теперь на 1 больше, а запись прошлого
+> терма коммитится сразу после выборов (с no-op), а не с первой клиентской командой.
 
 ## Эксперименты (/admin)
 
@@ -52,7 +72,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 
 Сценарии на `-local 3` (L — лидер, A и B — followers):
 
-1. Правило большинства. На A и B `accept_entries:false`, `SET w 4` на L даёт 202, не закоммичено.
+1. Правило большинства. На A и B `accept_entries:false`, `SET w 4` на L даёт 504, не закоммичено.
    Включить приём на одном B: запись доезжает, у лидера 2 из 3, commit_index растёт.
 2. Коммит без репликации. На L `commit:local`, затем `block?peer=A` и `block?peer=B`, `SET x old`
    (лидер сразу коммитит и применяет). A и B выбирают нового лидера, туда `SET x new`. После `unblock`
@@ -61,7 +81,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 3. Отстающий узел проигрывает выборы. На B `accept_entries:false`, несколько команд на L, затем
    `/admin/pause` на L. В логе A: `rejects node B: its log (...) is behind mine`, лидером становится A.
 4. Перезапись некоммиченных записей (Figure 7). Как в п.2, но без `commit:local`: `SET x old` на
-   изолированном лидере возвращает 202. После `unblock`: `log conflict at index 2 ... delete uncommitted
+   изолированном лидере возвращает 504. После `unblock`: `log conflict at index 2 ... delete uncommitted
    entries`, у всех `x=new`.
 5. Применение. На A `apply:false`: commit_index растёт, last_applied стоит. Вернуть `apply:true`: догоняет.
 
@@ -87,7 +107,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 
 ## Структура
 
-Слои зависят только сверху вниз: transport -> raft (логика) -> storage (данные); models и config общие.
+Слои зависят только сверху вниз: transport -> service (клиентское API) -> raft (логика) -> storage / statemachine (данные); models и config общие.
 
     cmd/
       main.go                  — запуск: флаги -> кластер -> узлы -> ожидание Ctrl+C -> остановка
@@ -96,13 +116,15 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
       config/config.go         — Config узла, Timing (таймауты), разбор -cluster / -local
       models/                  — чистые структуры данных: RPC, LogEntry, ответы /status и /cluster
       storage/memory.go        — слой данных: currentTerm, votedFor, log[] (только в памяти, без диска)
-      statemachine/kv.go       — state machine: KV, к которому применяются закоммиченные команды
+      statemachine/kv.go       — state machine: хэш-таблица key -> JSON и формат её команды put
+      service/hashtable.go     — клиентское API: Put (через лог), Get (ReadIndex), Log (команды из лога)
       raft/                    — слой логики, про HTTP ничего не знает
         node.go                — Node, конструктор, переходы Follower/Leader, таймер выборов
         election.go            — выборы (§5.2)
         heartbeat.go           — цикл лидера (heartbeat = AppendEntries), CheckQuorum; клиент его не будит
         replication.go         — nextIndex/matchIndex, ответы AppendEntries, правило коммита
-        apply.go               — POST /command (Submit), применение к state machine
+        apply.go               — Submit (запись команды и ожидание), применение к state machine
+        read.go                — ReadIndex: линеаризуемое чтение без записи в лог
         rpc.go                 — обработка RequestVote / AppendEntries на получателе
         admin.go               — Pause / Resume, выключатели экспериментов, блокировка каналов
         status.go              — Status / ClusterStatus / Log
@@ -110,7 +132,11 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
         errors.go              — ошибки логики (узел на паузе, не лидер, ...)
       transport/httptransport/ — транспортный слой
         server.go              — HTTP-сервер узла
-        handlers.go            — маршруты: HTTP <-> вызовы логики
+        handlers.go            — маршруты: Raft RPC, статус, отладка, /admin
+        client_api.go          — POST/GET /query, GET /log, пересылка запроса лидеру
+        validation.go          — проверка тела и параметров, ответ 422 в формате FastAPI
+        docs.go                — Swagger UI (/docs), /openapi.json со всеми узлами, CORS
+        apidocs/               — openapi.json и файлы Swagger UI (встраиваются через go:embed)
         respond.go             — JSON-ответы, 503 для паузы
         client.go              — HTTP-клиент к другим узлам (реализует raft.Transport)
 
@@ -119,10 +145,10 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 ### Сценарий 0. Обычная репликация
 
 ```bash
-curl -d 'SET x 1' localhost:8001/command   # 200, committed: true, result: OK
-curl -d 'GET x'   localhost:8001/command   # 200, result: 1
-curl -d 'SET y 2' localhost:8002/command   # 409: not a leader, leader_id: 1
-curl localhost:8003/kv                     # {"x": "1"}: follower применил то же
+curl -d '{"key":"x","value":1}' localhost:8001/query   # 200 {"key":"x","value":1}: закоммичено и применено
+curl 'localhost:8001/query?key=x'   # 200 {"key":"x","value":1}: линеаризуемое чтение
+curl -d '{"key":"y","value":2}' localhost:8002/query   # 200: follower сам переслал запрос лидеру
+curl localhost:8003/kv                     # {"x": 1}: follower применил то же
 curl -s localhost:8001/status | jq .replication   # next_index / match_index по followers
 ```
 
@@ -131,7 +157,7 @@ curl -s localhost:8001/status | jq .replication   # next_index / match_index п�
 ```bash
 curl -d '{"accept_entries":false}' localhost:8002/admin/experiments
 curl -d '{"accept_entries":false}' localhost:8003/admin/experiments
-curl -d 'SET w 4' localhost:8001/command   # через 2 с: 202, committed: false
+curl -d '{"key":"w","value":4}' localhost:8001/query   # примерно через 2.3 с: 504, запись осталась в логе лидера
 curl -d '{"accept_entries":true}'  localhost:8003/admin/experiments
 curl -s localhost:8001/status | jq '{commit_index, replication}'
 ```
@@ -141,19 +167,19 @@ curl -s localhost:8001/status | jq '{commit_index, replication}'
 ### Сценарий 2. Перезапись некоммиченных записей (Figure 7)
 
 ```bash
-curl -d 'SET x 1' localhost:8001/command
+curl -d '{"key":"x","value":1}' localhost:8001/query
 curl -X POST 'localhost:8001/admin/block?peer=2'
 curl -X POST 'localhost:8001/admin/block?peer=3'    # лидер изолирован
-curl -d 'SET x old' localhost:8001/command          # 202: запись только у него
+curl -d '{"key":"x","value":"old"}' localhost:8001/query          # 504: запись только у него
 curl -s localhost:8002/cluster | jq .leader         # 8002 и 8003 выбрали нового лидера
-curl -d 'SET x new' localhost:<новый лидер>/command
+curl -d '{"key":"x","value":"new"}' localhost:<новый лидер>/query
 curl -X POST 'localhost:8001/admin/unblock?peer=2'
 curl -X POST 'localhost:8001/admin/unblock?peer=3'
 # подождать 2-3 секунды
-curl localhost:8001/log; curl localhost:8001/kv     # x = new везде
+curl localhost:8001/raft/log; curl localhost:8001/kv     # x = new везде
 ```
 
-В логе старого лидера: `log conflict at index 2 (my term 1, leader's term 2) -> delete uncommitted entries 2..2`. Запись не была закоммичена, поэтому её потеря допустима: клиент и так получил 202, а не «OK».
+В логе старого лидера: `log conflict at index 2 (my term 1, leader's term 2) -> delete uncommitted entries 2..2`. Запись не была закоммичена, поэтому её потеря допустима: клиент и так получил 504, а не «OK».
 
 ### Сценарий 3. Коммит без репликации ломает безопасность
 
@@ -163,8 +189,8 @@ curl localhost:8001/log; curl localhost:8001/kv     # x = new везде
 
 ```bash
 curl -d '{"accept_entries":false}' localhost:8003/admin/experiments
-curl -d 'SET k1 1' localhost:8001/command
-curl -d 'SET k2 2' localhost:8001/command
+curl -d '{"key":"k1","value":1}' localhost:8001/query
+curl -d '{"key":"k2","value":2}' localhost:8001/query
 curl -X POST localhost:8001/admin/pause            # лидер «упал»
 curl -s localhost:8002/cluster | jq .leader         # лидером стал 2
 ```
@@ -175,7 +201,7 @@ curl -s localhost:8002/cluster | jq .leader         # лидером стал 2
 
 ```bash
 curl -d '{"apply":false}' localhost:8002/admin/experiments
-curl -d 'SET a 5' localhost:8001/command
+curl -d '{"key":"a","value":5}' localhost:8001/query
 curl -s localhost:8002/status | jq '{commit_index, last_applied}'   # commit вырос, applied нет
 curl localhost:8002/kv                                               # без a
 curl -d '{"apply":true}' localhost:8002/admin/experiments            # догнал
@@ -191,7 +217,7 @@ curl -d '{"apply":true}' localhost:8002/admin/experiments            # догн�
 
 ```bash
 curl -X POST 'localhost:8001/admin/delay?peer=3&ms=5000'
-curl -d 'SET x 1' localhost:8001/command          # сразу 200 OK: хватило узлов 1 и 2
+curl -d '{"key":"x","value":1}' localhost:8001/query          # сразу 200 OK: хватило узлов 1 и 2
 curl localhost:8002/kv                           # {"x":"1"}
 curl localhost:8003/kv                           # {}  ещё пусто
 curl -s localhost:8001/status | jq .replication  # у узла 3 match_index 0
@@ -205,8 +231,8 @@ curl localhost:8003/kv                           # {"x":"1"}
 
 ```bash
 curl -X POST localhost:8003/admin/pause
-curl -d 'SET a 1' localhost:8001/command          # 200 OK
-curl -d 'SET b 2' localhost:8001/command          # 200 OK
+curl -d '{"key":"a","value":1}' localhost:8001/query          # 200 OK
+curl -d '{"key":"b","value":2}' localhost:8001/query          # 200 OK
 curl -s localhost:8001/status | jq .replication  # узел 3: next_index 1, match_index 0
 curl -X POST localhost:8003/admin/resume
 curl localhost:8003/kv                           # через полсекунды {"a":"1","b":"2"}
@@ -220,25 +246,25 @@ curl localhost:8003/kv                           # через полсекунд
 
 ```bash
 curl -d '{"commit":"off"}' localhost:8001/admin/experiments
-curl -d 'SET a 1' localhost:8001/command          # 202: committed false
-curl -s localhost:8002/log | jq .entries         # запись есть на всех, committed: false
+curl -d '{"key":"a","value":1}' localhost:8001/query          # примерно через 2.3 с: 504, запись осталась в логе лидера
+curl -s localhost:8002/raft/log | jq .entries         # запись есть на всех, committed: false
 curl -X POST localhost:8001/admin/pause          # лидер упал
 # через 2-3 секунды новый лидер, например 2
-curl -s localhost:8002/log | jq .entries         # [1, term 1, SET a 1, committed: false]
-curl -d 'SET b 2' localhost:8002/command          # 200 OK
-curl -s localhost:8002/log | jq .entries         # обе записи committed: true
+curl -s localhost:8002/raft/log | jq .entries         # [1, term 1, SET a 1, committed: false]
+curl -d '{"key":"b","value":2}' localhost:8002/query          # 200 OK
+curl -s localhost:8002/raft/log | jq .entries         # обе записи committed: true
 ```
 
-запись есть у большинства, поэтому новый лидер обязательно её имеет и не потеряет. Но сам он её не коммитит: это запись прошлого терма (§5.4.2, Figure 8). Она коммитится косвенно, когда закоммитится первая запись нового терма (`SET b 2`). Клиент получил 202, то есть «не знаю, сохранилось ли»; если он повторит команду, она выполнится дважды. От этого защищают id запросов клиента (§8), у нас их нет.
+запись есть у большинства, поэтому новый лидер обязательно её имеет и не потеряет. Но сам он её не коммитит: это запись прошлого терма (§5.4.2, Figure 8). Она коммитится косвенно, когда закоммитится первая запись нового терма (`SET b 2`). Клиент получил 504, то есть «не знаю, сохранилось ли»; если он повторит команду, она выполнится дважды. От этого защищают id запросов клиента (§8), у нас их нет.
 
 ### Случай 4. Лидер закоммитил и упал, followers не успели об этом узнать
 
 ```bash
-curl -d 'SET a 1' localhost:8001/command && curl -X POST localhost:8001/admin/pause
+curl -d '{"key":"a","value":1}' localhost:8001/query && curl -X POST localhost:8001/admin/pause
 curl -s localhost:8002/status | jq '{commit_index, log_length}'   # commit_index 0, log_length 1
 curl localhost:8002/kv                                            # {} ещё не применено
 # через 2-3 секунды новый лидер, например 3
-curl -d 'SET b 2' localhost:8003/command
+curl -d '{"key":"b","value":2}' localhost:8003/query
 curl localhost:8002/kv                                            # {"a":"1","b":"2"}
 ```
 
@@ -247,26 +273,26 @@ curl localhost:8002/kv                                            # {"a":"1","b"
 ### Случай 5. Упало большинство
 
 ```bash
-curl -d 'SET a 1' localhost:8001/command          # 200 OK
+curl -d '{"key":"a","value":1}' localhost:8001/query          # 200 OK
 curl -X POST localhost:8002/admin/pause
 curl -X POST localhost:8003/admin/pause
-curl -d 'SET b 2' localhost:8001/command          # через 2 с: 202, committed false
+curl -d '{"key":"b","value":2}' localhost:8001/query          # примерно через 2.3 с: 504, запись осталась в логе лидера
 curl -s localhost:8001/status | jq .state        # через ~1 с Candidate: CheckQuorum снял лидера
 curl -X POST localhost:8002/admin/resume
 curl -X POST localhost:8003/admin/resume
 # через 3-4 секунды
 curl -s localhost:8001/cluster | jq .leader      # снова 1: у него самый свежий лог
-curl -s localhost:8001/log | jq .entries         # SET b 2 есть у всех, но committed: false
+curl -s localhost:8001/raft/log | jq .entries         # SET b 2 есть у всех, но committed: false
 ```
 
-без большинства ничего не коммитится, клиент получает 202. Лидер сам уходит в Follower, потому что не слышит большинство (CheckQuorum), и без кворума выборы не заканчиваются. После возвращения узлов лидером становится узел с самым свежим логом (другим он не даст голос), и `SET b 2` доезжает до всех, но коммитится только со следующей командой (как в случае 3). В трёх моих прогонах лидером каждый раз снова становился узел 1.
+без большинства ничего не коммитится, клиент получает 504. Лидер сам уходит в Follower, потому что не слышит большинство (CheckQuorum), и без кворума выборы не заканчиваются. После возвращения узлов лидером становится узел с самым свежим логом (другим он не даст голос), и `SET b 2` доезжает до всех, но коммитится только со следующей командой (как в случае 3). В трёх моих прогонах лидером каждый раз снова становился узел 1.
 
 ### Случай 6. Узел с задержкой не может стать лидером
 
 ```bash
 curl -X POST 'localhost:8001/admin/delay?peer=3&ms=30000'
-curl -d 'SET k1 1' localhost:8001/command
-curl -d 'SET k2 2' localhost:8001/command
+curl -d '{"key":"k1","value":1}' localhost:8001/query
+curl -d '{"key":"k2","value":2}' localhost:8001/query
 curl -X POST localhost:8001/admin/pause          # лидер упал, у узла 3 лог пустой
 # через 2-3 секунды
 curl -s localhost:8002/cluster | jq .leader      # 2, а не 3

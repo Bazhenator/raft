@@ -30,8 +30,8 @@ type Storage interface {
 }
 
 // StateMachine is what committed commands are applied to. Implemented by statemachine.KV.
-// Not safe for concurrent use: Node calls it under n.mu.
+// Raft doesn't know the command format: it passes LogEntry.Command as is.
+// The result is only written to the node's log.
 type StateMachine interface {
-	Apply(command string) string
-	Snapshot() map[string]string
+	Apply(command []byte) string
 }

@@ -52,10 +52,12 @@ func (n *Node) sendHeartbeats(term int) bool {
 	// (replicateTo); here it covers the cases with nobody to reply: a cluster of one
 	// node and the commit=local experiment.
 	n.advanceCommitLocked()
+	n.serveReadsLocked() // same: a one-node cluster confirms reads by itself
 
+	now := time.Now()
 	reqs := make([]appendRequest, 0, len(n.cfg.Peers))
 	for id, addr := range n.reachablePeersLocked() {
-		reqs = append(reqs, n.appendRequestsLocked(id, addr)...)
+		reqs = append(reqs, n.appendRequestsLocked(id, addr, now)...)
 	}
 
 	n.mu.Unlock()
