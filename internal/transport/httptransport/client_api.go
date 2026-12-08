@@ -1,10 +1,11 @@
 package httptransport
 
 import (
-	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 
 	"github.com/Bazhenator/raft/internal/raft"
 )
@@ -15,11 +16,9 @@ import (
 //	GET  /query?key=...                              linearizable read -> {"key", "value"}
 //	GET  /log                                        client commands of this node's log
 //
-// Any node accepts POST/GET /query: a follower forwards the request to the leader
-// and returns the leader's answer. Invalid input gets 422 in FastAPI's format.
-
-// headerForwarded marks a request already forwarded once, so it is never forwarded in a loop.
-const headerForwarded = "X-Raft-Forwarded-By"
+// Any node accepts POST/GET /query: a follower answers 307 Temporary Redirect with
+// Location = the same request on the leader (307 keeps the method and the body, so
+// POST stays POST). Invalid input gets 422 in FastAPI's format.
 
 // maxBody limits the size of a client request body.
 const maxBody = 1 << 20
@@ -38,7 +37,7 @@ func (h *handlers) queryPost(w http.ResponseWriter, r *http.Request) {
 
 	out, err := h.ht.Put(in)
 	if err != nil {
-		h.clientError(w, r, body, err)
+		h.clientError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -53,23 +52,23 @@ func (h *handlers) queryGet(w http.ResponseWriter, r *http.Request) {
 
 	out, err := h.ht.Get(key)
 	if err != nil {
-		h.clientError(w, r, nil, err)
+		h.clientError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-// logGet answers with this node's own log: no forwarding, so each node can be inspected.
+// logGet answers with this node's own log: not redirected, so each node can be inspected.
 func (h *handlers) logGet(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.ht.Log())
 }
 
-// clientError maps service/Raft errors to HTTP. A non-leader that knows the leader forwards.
-func (h *handlers) clientError(w http.ResponseWriter, r *http.Request, body []byte, err error) {
+// clientError maps service/Raft errors to HTTP. A non-leader that knows the leader redirects.
+func (h *handlers) clientError(w http.ResponseWriter, r *http.Request, err error) {
 	var notLeader *raft.NotLeaderError
 	switch {
-	case errors.As(err, &notLeader) && notLeader.Known() && r.Header.Get(headerForwarded) == "":
-		h.forward(w, r, notLeader.LeaderAddr, body)
+	case errors.As(err, &notLeader) && notLeader.Known():
+		redirectToLeader(w, r, notLeader.LeaderAddr)
 	case errors.As(err, &notLeader), errors.Is(err, raft.ErrNodeDown):
 		writeDetail(w, http.StatusServiceUnavailable, err.Error()) // no leader now: retry later
 	case errors.Is(err, raft.ErrOverwritten):
@@ -81,25 +80,24 @@ func (h *handlers) clientError(w http.ResponseWriter, r *http.Request, body []by
 	}
 }
 
-// forward repeats the client request on the leader and copies its answer back.
-func (h *handlers) forward(w http.ResponseWriter, r *http.Request, leaderAddr string, body []byte) {
-	req, err := http.NewRequestWithContext(r.Context(), r.Method,
-		"http://"+leaderAddr+r.URL.RequestURI(), bytes.NewReader(body))
+// redirectToLeader answers 307 with Location = the same request on the leader.
+// 307 (not 301/302) obliges the client to repeat the same method with the same body.
+//
+// If the leader's address is a loopback one (cluster started with -local), the host is
+// taken from this request, so a client on another device gets 192.168.x.x:<leader port>
+// and not 127.0.0.1, which would point to the client's own machine.
+func redirectToLeader(w http.ResponseWriter, r *http.Request, leaderAddr string) {
+	host, port, err := net.SplitHostPort(leaderAddr)
 	if err != nil {
-		writeDetail(w, http.StatusInternalServerError, err.Error())
+		writeDetail(w, http.StatusInternalServerError, "bad leader address "+leaderAddr)
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(headerForwarded, r.Host)
-
-	resp, err := h.forwarder.Do(req)
-	if err != nil {
-		writeDetail(w, http.StatusBadGateway, "leader "+leaderAddr+" is unavailable: "+err.Error())
-		return
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		if reqHost, _, err := net.SplitHostPort(r.Host); err == nil {
+			host = reqHost
+		}
 	}
-	defer resp.Body.Close()
-
-	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	loc := "http://" + net.JoinHostPort(strings.Trim(host, "[]"), port) + r.URL.RequestURI()
+	w.Header().Set("Location", loc)
+	writeDetail(w, http.StatusTemporaryRedirect, "not a leader, redirect to the leader: "+loc)
 }

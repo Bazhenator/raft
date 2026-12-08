@@ -3,7 +3,7 @@
   "info": {
     "title": "Raft: реплицируемая хэш-таблица",
     "version": "3.0.0",
-    "description": "Клиентское API (по `client_openapi.json`). Запрос можно слать на **любой** узел — follower сам перешлёт его лидеру. Узел выбирается в списке **Servers** выше.\n\nЗапись `POST /query` отвечает после коммита большинством. Чтение `GET /query` линеаризуемое (ReadIndex): видит все завершённые записи.\n\nРучки в разделе **debug** — для демонстрации, их нет в спецификации преподавателя."
+    "description": "Клиентское API (по `client_openapi.json`). Запрос можно слать на **любой** узел — follower ответит редиректом 307 на лидера (Swagger переходит сам). Узел выбирается в списке **Servers** выше.\n\nЗапись `POST /query` отвечает после коммита большинством. Чтение `GET /query` линеаризуемое (ReadIndex): видит все завершённые записи.\n\nРучки в разделе **debug** — для демонстрации, их нет в спецификации преподавателя."
   },
   "tags": [
     {
@@ -103,19 +103,6 @@
               }
             }
           },
-          "502": {
-            "description": "Узел не смог переслать запрос лидеру.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Detail"
-                },
-                "example": {
-                  "detail": "leader 127.0.0.1:8001 is unavailable"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Лидера сейчас нет (идут выборы) или узел на паузе. Повторите позже.",
             "content": {
@@ -139,6 +126,17 @@
                 "example": {
                   "detail": "timeout: entry 3 not committed within 2.3s (no majority?), it stays in the leader's log"
                 }
+              }
+            }
+          },
+          "307": {
+            "description": "Узел не лидер: повторите тот же запрос по адресу из заголовка Location (лидер).",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Тот же запрос на лидере"
               }
             }
           }
@@ -186,19 +184,6 @@
               }
             }
           },
-          "502": {
-            "description": "Узел не смог переслать запрос лидеру.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Detail"
-                },
-                "example": {
-                  "detail": "leader 127.0.0.1:8001 is unavailable"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Лидера сейчас нет (идут выборы) или узел на паузе. Повторите позже.",
             "content": {
@@ -222,6 +207,17 @@
                 "example": {
                   "detail": "timeout: entry 3 not committed within 2.3s (no majority?), it stays in the leader's log"
                 }
+              }
+            }
+          },
+          "307": {
+            "description": "Узел не лидер: повторите тот же запрос по адресу из заголовка Location (лидер).",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Тот же запрос на лидере"
               }
             }
           }

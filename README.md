@@ -5,7 +5,7 @@ now available:
 - Leader's election
 - REST status collecting
 - Log replication: nextIndex/matchIndex, commit rule, no-op on election, state machine (hash table)
-- Client API (client_openapi.json): POST/GET /query, GET /log; linearizable reads (ReadIndex), forwarding to the leader
+- Client API (client_openapi.json): POST/GET /query, GET /log; linearizable reads (ReadIndex), 307 redirect to the leader
 - Experiment switches in /admin
 
 ## Fast start
@@ -26,7 +26,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 ## Клиентское API (этап 3, `client_openapi.json`)
 
 Реплицируемая хэш-таблица: ключ — строка, значение — любой JSON (строка, число, массив, объект, null).
-Запрос можно слать на **любой** узел: follower сам перешлёт его лидеру.
+Запрос можно слать на **любой** узел: follower отвечает `307 Temporary Redirect` на лидера (curl: флаг `-L`, Swagger и браузер переходят сами).
 
     curl -d '{"key":"x","value":1}' localhost:8001/query          # запись: 200 {"key":"x","value":1} после коммита
     curl 'localhost:8001/query?key=x'                             # чтение: 200 {"key":"x","value":1} (нет ключа -> value null)
@@ -48,7 +48,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 
 Отладочные ручки: `GET /raft/log` (лог узла: index, term, type, command, committed, applied), `GET /kv` (вся таблица узла).
 
-Подробно, как устроено (слои, ReadIndex, no-op, пересылка): `docs/klientskoe-api.md`.
+Подробно, как устроено (слои, ReadIndex, no-op, редирект на лидера): `docs/klientskoe-api.md`.
 
 Правило коммита (§5.3, §5.4.2): лидер двигает commitIndex на N, если N есть у большинства
 (matchIndex) и log[N].term == currentTerm. Новый лидер сразу дописывает пустую запись no-op (индекс 1 в новом
@@ -133,7 +133,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
       transport/httptransport/ — транспортный слой
         server.go              — HTTP-сервер узла
         handlers.go            — маршруты: Raft RPC, статус, отладка, /admin
-        client_api.go          — POST/GET /query, GET /log, пересылка запроса лидеру
+        client_api.go          — POST/GET /query, GET /log, редирект 307 на лидера
         validation.go          — проверка тела и параметров, ответ 422 в формате FastAPI
         docs.go                — Swagger UI (/docs), /openapi.json со всеми узлами, CORS
         apidocs/               — openapi.json и файлы Swagger UI (встраиваются через go:embed)

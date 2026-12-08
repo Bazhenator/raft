@@ -10,10 +10,9 @@ import (
 
 // handlers translate HTTP <-> calls to the logic and service layers. No Raft logic lives here.
 type handlers struct {
-	node      Node
-	ht        Hashtable
-	forwarder *http.Client // follower -> leader forwarding of client requests
-	docs      *apiDocs     // Swagger UI and the OpenAPI spec
+	node Node
+	ht   Hashtable
+	docs *apiDocs // Swagger UI and the OpenAPI spec
 }
 
 func (h *handlers) routes() http.Handler {

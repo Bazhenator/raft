@@ -39,10 +39,6 @@ type Hashtable interface {
 	Snapshot() map[string]json.RawMessage
 }
 
-// forwardTimeout bounds a client request forwarded from a follower to the leader:
-// the leader may wait for commit up to a few seconds.
-const forwardTimeout = 10 * time.Second
-
 // ServerConfig says where a node's HTTP server listens and what the cluster looks like.
 type ServerConfig struct {
 	ID int
@@ -63,10 +59,9 @@ type Server struct {
 // NewServer creates a server for node and its client API. Call Start to begin serving.
 func NewServer(cfg ServerConfig, node Node, ht Hashtable, logger *log.Logger) *Server {
 	h := &handlers{
-		node:      node,
-		ht:        ht,
-		forwarder: &http.Client{Timeout: forwardTimeout},
-		docs:      newAPIDocs(cfg.ID, cfg.Nodes),
+		node: node,
+		ht:   ht,
+		docs: newAPIDocs(cfg.ID, cfg.Nodes),
 	}
 	return &Server{
 		addr:   cfg.Listen,
