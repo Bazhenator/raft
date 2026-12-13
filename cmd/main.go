@@ -13,7 +13,7 @@ func main() {
 	f := mustParseFlags()
 	cluster, ids := mustInitCluster(f)
 	apps := mustInitApps(cluster, ids, f)
-	printBanner(cluster, ids)
+	printBanner(cluster, ids, f)
 
 	for _, a := range apps {
 		a.node.Start()

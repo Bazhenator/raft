@@ -1,10 +1,12 @@
 package raft
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,22 +62,33 @@ func (t *memTransport) Status(addr string) (models.Status, error) {
 }
 
 var testTiming = config.Timing{
-	HeartbeatInterval:  100 * time.Millisecond,
-	ElectionTimeoutMin: 400 * time.Millisecond,
-	ElectionTimeoutMax: 700 * time.Millisecond,
+	HeartbeatInterval:  10 * time.Millisecond,
+	ElectionTimeoutMin: 40 * time.Millisecond,
+	ElectionTimeoutMax: 70 * time.Millisecond,
 }
 
-func startCluster(t *testing.T, size int) ([]*Node, *memTransport) {
+func put(key, value string) []byte {
+	cmd, err := statemachine.EncodePut(key, json.RawMessage(strconv.Quote(value)))
+	if err != nil {
+		panic(err)
+	}
+	return cmd
+}
+
+func startCluster(t *testing.T, size int) ([]*Node, *memTransport, []*statemachine.KV) {
 	t.Helper()
 	tr := &memTransport{nodes: map[string]*Node{}}
 	cluster := config.LocalCluster(size, 9000)
 	nodes := make([]*Node, 0, size)
+	kvs := make([]*statemachine.KV, 0, size)
 	for id := 1; id <= size; id++ {
 		cfg, err := cluster.NodeConfig(id, testTiming, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := NewNode(cfg, storage.NewMemory(), statemachine.NewKV(), tr, log.New(io.Discard, "", 0))
+		kv := statemachine.NewKV()
+		n := NewNode(cfg, storage.NewMemory(), kv, tr, log.New(io.Discard, "", 0))
+		kvs = append(kvs, kv)
 		tr.nodes[cfg.Addr] = n
 		nodes = append(nodes, n)
 	}
@@ -87,7 +100,7 @@ func startCluster(t *testing.T, size int) ([]*Node, *memTransport) {
 			n.Stop()
 		}
 	})
-	return nodes, tr
+	return nodes, tr, kvs
 }
 
 func waitLeader(t *testing.T, nodes []*Node) *Node {
@@ -107,21 +120,20 @@ func waitLeader(t *testing.T, nodes []*Node) *Node {
 
 // Commands from the client are committed by majority and applied on every node.
 func TestReplicationThreeNodes(t *testing.T) {
-	nodes, _ := startCluster(t, 3)
+	nodes, _, kvs := startCluster(t, 3)
 	leader := waitLeader(t, nodes)
 
 	for i := 0; i < 3; i++ {
-		resp, err := leader.Submit(fmt.Sprintf("SET k%d v%d", i, i))
-		if err != nil || !resp.Committed || resp.Result != "OK" {
-			t.Fatalf("submit %d: resp=%+v err=%v", i, resp, err)
+		if _, err := leader.Submit(put(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))); err != nil {
+			t.Fatalf("submit %d: %v", i, err)
 		}
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		ok := true
-		for _, n := range nodes {
-			if n.StateMachine()["k2"] != "v2" {
+		for _, kv := range kvs {
+			if v, _ := kv.Get("k2"); string(v) != `"v2"` {
 				ok = false
 			}
 		}
@@ -136,7 +148,7 @@ func TestReplicationThreeNodes(t *testing.T) {
 // Lazy replication: client requests do not wake the replication loop.
 // 30 concurrent commands must not cause more AppendEntries than the ticker does by itself.
 func TestClientDoesNotTriggerReplication(t *testing.T) {
-	nodes, tr := startCluster(t, 3)
+	nodes, tr, _ := startCluster(t, 3)
 	leader := waitLeader(t, nodes)
 	peers := int64(len(nodes) - 1)
 
@@ -150,7 +162,7 @@ func TestClientDoesNotTriggerReplication(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if resp, err := leader.Submit(fmt.Sprintf("SET c%d %d", i, i)); err == nil && resp.Committed {
+			if _, err := leader.Submit(put(fmt.Sprintf("c%d", i), "x")); err == nil {
 				committed.Add(1)
 			}
 		}(i)
@@ -176,11 +188,78 @@ func TestClientDoesNotTriggerReplication(t *testing.T) {
 
 // A one-node cluster has nobody to reply, so the loop itself must commit (Submit no longer does).
 func TestOneNodeClusterCommitsViaLoop(t *testing.T) {
-	nodes, _ := startCluster(t, 1)
+	nodes, _, kvs := startCluster(t, 1)
 	leader := waitLeader(t, nodes)
 
-	resp, err := leader.Submit("SET x 1")
-	if err != nil || !resp.Committed || resp.Result != "OK" {
-		t.Fatalf("one-node cluster must still commit via its loop: resp=%+v err=%v", resp, err)
+	if _, err := leader.Submit(put("x", "1")); err != nil {
+		t.Fatalf("one-node cluster must still commit via its loop: %v", err)
+	}
+	if err := leader.ReadIndex(); err != nil {
+		t.Fatalf("read in one-node cluster: %v", err)
+	}
+	if v, _ := kvs[0].Get("x"); string(v) != `"1"` {
+		t.Fatalf("x = %s", v)
+	}
+}
+
+// A new leader appends a no-op: it commits entries of previous terms (§5.4.2)
+// without any client command.
+func TestLeaderAppendsNoOp(t *testing.T) {
+	nodes, _, _ := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		v := leader.Log()
+		if len(v.Entries) > 0 && v.Entries[0].Type == models.EntryNoOp && v.CommitIndex >= 1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("no committed no-op at index 1: %+v", leader.Log())
+}
+
+// ReadIndex sees a completed write and fails on a follower.
+func TestReadIndex(t *testing.T) {
+	nodes, _, kvs := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+
+	if _, err := leader.Submit(put("r", "42")); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.ReadIndex(); err != nil {
+		t.Fatalf("read on leader: %v", err)
+	}
+	for i, n := range nodes {
+		if n == leader {
+			if v, _ := kvs[i].Get("r"); string(v) != `"42"` {
+				t.Fatalf("leader reads %s", v)
+			}
+			continue
+		}
+		var nl *NotLeaderError
+		if err := n.ReadIndex(); !errors.As(err, &nl) {
+			t.Fatalf("read on follower: want NotLeaderError, got %v", err)
+		}
+	}
+}
+
+// A leader cut off from the majority must not serve reads: it could be stale.
+func TestReadIndexNeedsMajority(t *testing.T) {
+	nodes, _, _ := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+	if _, err := leader.Submit(put("a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	for id := range leader.cfg.Peers {
+		if err := leader.Block(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := leader.ReadIndex()
+	var nl *NotLeaderError
+	if err == nil || !(errors.Is(err, ErrTimeout) || errors.As(err, &nl)) {
+		t.Fatalf("isolated leader served a read: err=%v", err)
 	}
 }

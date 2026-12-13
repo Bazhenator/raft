@@ -23,23 +23,34 @@ const (
 
 // Client calls other nodes over HTTP.
 type Client struct {
-	http *http.Client
+	http *http.Client // votes, heartbeats, status: must be fast
+	bulk *http.Client // AppendEntries with entries: a large value may take seconds over Wi-Fi
 }
 
-// NewClient creates a client; timeout bounds every request.
+// bulkTimeout bounds an AppendEntries that carries entries.
+const bulkTimeout = 60 * time.Second
+
+// NewClient creates a client; timeout bounds every request without log entries.
 func NewClient(timeout time.Duration) *Client {
-	return &Client{http: &http.Client{Timeout: timeout}}
+	return &Client{
+		http: &http.Client{Timeout: timeout},
+		bulk: &http.Client{Timeout: bulkTimeout},
+	}
 }
 
 func (c *Client) RequestVote(addr string, args models.RequestVoteArgs) (models.RequestVoteReply, error) {
 	var reply models.RequestVoteReply
-	err := c.post(addr, pathRequestVote, args, &reply)
+	err := c.post(c.http, addr, pathRequestVote, args, &reply)
 	return reply, err
 }
 
 func (c *Client) AppendEntries(addr string, args models.AppendEntriesArgs) (models.AppendEntriesReply, error) {
 	var reply models.AppendEntriesReply
-	err := c.post(addr, pathAppendEntries, args, &reply)
+	hc := c.http
+	if len(args.Entries) > 0 {
+		hc = c.bulk
+	}
+	err := c.post(hc, addr, pathAppendEntries, args, &reply)
 	return reply, err
 }
 
@@ -56,13 +67,13 @@ func (c *Client) Status(addr string) (models.Status, error) {
 	return st, err
 }
 
-func (c *Client) post(addr, path string, req, resp any) error {
+func (c *Client) post(hc *http.Client, addr, path string, req, resp any) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
 
-	r, err := c.http.Post("http://"+addr+path, "application/json", bytes.NewReader(body))
+	r, err := hc.Post("http://"+addr+path, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

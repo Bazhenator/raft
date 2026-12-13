@@ -1,36 +1,26 @@
 package models
 
-// CommandRequest is the body of POST /command.
-type CommandRequest struct {
-	Command string `json:"command"`
+import "encoding/json"
+
+// KeyValue is the client API pair: body of POST /query (HashtablePostInput),
+// answer of GET /query and an element of GET /log (HashtablePostOutput).
+// Value is any JSON: string, number, array, object or null.
+type KeyValue struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
 }
 
-// CommandResponse is the answer of POST /command on the leader.
-type CommandResponse struct {
-	Index     int    `json:"index"`
-	Term      int    `json:"term"`
-	Committed bool   `json:"committed"`
-	Result    string `json:"result,omitempty"` // state machine output, when committed and applied
-	Error     string `json:"error,omitempty"`
-}
-
-// NotLeaderResponse is the 409 answer of POST /command on a non-leader.
-type NotLeaderResponse struct {
-	Error      string `json:"error"`
-	LeaderID   *int   `json:"leader_id"`
-	LeaderAddr string `json:"leader_addr,omitempty"`
-}
-
-// LogEntryView is one row of GET /log.
+// LogEntryView is one row of GET /raft/log (debug view of the Raft log).
 type LogEntryView struct {
-	Index     int    `json:"index"`
-	Term      int    `json:"term"`
-	Command   string `json:"command"`
-	Committed bool   `json:"committed"`
-	Applied   bool   `json:"applied"`
+	Index     int             `json:"index"`
+	Term      int             `json:"term"`
+	Type      EntryType       `json:"type"`
+	Command   json.RawMessage `json:"command,omitempty"`
+	Committed bool            `json:"committed"`
+	Applied   bool            `json:"applied"`
 }
 
-// LogView is the answer of GET /log.
+// LogView is the answer of GET /raft/log.
 type LogView struct {
 	CommitIndex int            `json:"commit_index"`
 	LastApplied int            `json:"last_applied"`

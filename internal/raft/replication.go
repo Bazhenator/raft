@@ -9,31 +9,40 @@ import (
 // Log replication, leader side (§5.3, §5.4.2).
 
 type appendRequest struct {
-	id    int
-	addr  string
-	args  models.AppendEntriesArgs
-	delay time.Duration // experiment: wait this long before sending
+	id     int
+	addr   string
+	args   models.AppendEntriesArgs
+	delay  time.Duration // experiment: wait this long before sending
+	sentAt time.Time     // when the tick built it; a reply confirms leadership as of this moment
+	// carriesEntries: this request holds the entries for the peer; while it is on its way,
+	// the next ticks send only empty heartbeats to that peer (see appendRequestsLocked).
+	carriesEntries bool
 }
 
 // appendRequestsLocked builds what to send to one peer on this tick.
-// Normally it is one AppendEntries. With a delay experiment on that peer, entries go
-// in a separate late request, and an empty heartbeat goes now, so the follower still
-// hears the leader and doesn't start an election.
-func (n *Node) appendRequestsLocked(id int, addr string) []appendRequest {
+//
+// At most one request with entries per peer is on its way at a time. A large value can
+// take seconds to transfer; meanwhile the next ticks send that peer only an empty
+// heartbeat, so it keeps hearing the leader (no election) and the leader keeps hearing it
+// (CheckQuorum), and the same megabytes are not sent again every tick.
+// With a delay experiment on the peer, entries go in a separate late request.
+func (n *Node) appendRequestsLocked(id int, addr string, now time.Time) []appendRequest {
 	args := n.appendArgsLocked(id)
-	d := n.delays[id]
-	if d <= 0 || len(args.Entries) == 0 {
-		return []appendRequest{{id: id, addr: addr, args: args}}
-	}
-
 	hb := args
 	hb.Entries = nil
-	reqs := []appendRequest{{id: id, addr: addr, args: hb}}
-	if !n.delayedInFlight[id] { // one late request at a time, not one per tick
-		n.delayedInFlight[id] = true
-		reqs = append(reqs, appendRequest{id: id, addr: addr, args: args, delay: d})
+	heartbeat := appendRequest{id: id, addr: addr, args: hb, sentAt: now}
+
+	if len(args.Entries) == 0 || n.entriesInFlight[id] {
+		return []appendRequest{heartbeat}
 	}
-	return reqs
+
+	n.entriesInFlight[id] = true
+	withEntries := appendRequest{id: id, addr: addr, args: args, sentAt: now, carriesEntries: true}
+	if d := n.delays[id]; d > 0 {
+		withEntries.delay = d
+		return []appendRequest{heartbeat, withEntries}
+	}
+	return []appendRequest{withEntries}
 }
 
 // appendArgsLocked builds AppendEntries for one peer: everything from nextIndex[id].
@@ -54,6 +63,13 @@ func (n *Node) appendArgsLocked(id int) models.AppendEntriesArgs {
 
 // replicateTo sends one AppendEntries and updates nextIndex/matchIndex by the reply.
 func (n *Node) replicateTo(r appendRequest) {
+	if r.carriesEntries {
+		defer func() {
+			n.mu.Lock()
+			n.entriesInFlight[r.id] = false
+			n.mu.Unlock()
+		}()
+	}
 	if r.delay > 0 {
 		n.logf("experiment: entries %d..%d to node %d are delayed by %s",
 			r.args.PrevLogIndex+1, r.args.PrevLogIndex+len(r.args.Entries), r.id, r.delay)
@@ -62,11 +78,6 @@ func (n *Node) replicateTo(r appendRequest) {
 		case <-n.stop:
 			return
 		}
-		defer func() {
-			n.mu.Lock()
-			n.delayedInFlight[r.id] = false
-			n.mu.Unlock()
-		}()
 	}
 
 	reply, err := n.transport.AppendEntries(r.addr, r.args)
@@ -87,7 +98,12 @@ func (n *Node) replicateTo(r appendRequest) {
 	if n.state != Leader || n.store.CurrentTerm() != r.args.Term {
 		return
 	}
+	// Any answer in our term (success or not) means the peer still follows us.
 	n.lastAck[r.id] = time.Now()
+	if r.sentAt.After(n.ackedSentAt[r.id]) {
+		n.ackedSentAt[r.id] = r.sentAt
+	}
+	defer n.serveReadsLocked()
 
 	if reply.Success {
 		match := r.args.PrevLogIndex + len(r.args.Entries)

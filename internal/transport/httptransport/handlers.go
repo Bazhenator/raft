@@ -1,19 +1,18 @@
 package httptransport
 
 import (
-	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Bazhenator/raft/internal/models"
-	"github.com/Bazhenator/raft/internal/raft"
 )
 
-// handlers translate HTTP <-> calls to the logic layer. No Raft logic lives here.
+// handlers translate HTTP <-> calls to the logic and service layers. No Raft logic lives here.
 type handlers struct {
 	node Node
+	ht   Hashtable
+	docs *apiDocs // Swagger UI and the OpenAPI spec
 }
 
 func (h *handlers) routes() http.Handler {
@@ -27,9 +26,18 @@ func (h *handlers) routes() http.Handler {
 	mux.HandleFunc("GET "+pathStatus, h.status)
 	mux.HandleFunc("GET /cluster", h.cluster)
 
-	// Client API and replicated data
-	mux.HandleFunc("POST /command", h.command)
-	mux.HandleFunc("GET /log", h.log)
+	// Client API (client_openapi.json), see client_api.go
+	mux.HandleFunc("POST /query", h.queryPost)
+	mux.HandleFunc("GET /query", h.queryGet)
+	mux.HandleFunc("GET /log", h.logGet)
+
+	// Swagger UI (GET /docs) and the OpenAPI spec, see docs.go
+	mux.HandleFunc("GET /docs", h.docs.redirect)
+	mux.Handle("GET /docs/", h.docs.ui())
+	mux.HandleFunc("GET /openapi.json", h.docs.spec)
+
+	// Debug views of this node: Raft log with commit marks, the whole table
+	mux.HandleFunc("GET /raft/log", h.raftLog)
 	mux.HandleFunc("GET /kv", h.kv)
 
 	// Failure simulation and experiments
@@ -86,41 +94,12 @@ func (h *handlers) resume(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.node.Status())
 }
 
-// command accepts a client command: JSON {"command": "SET x 1"} or a plain-text body.
-func (h *handlers) command(w http.ResponseWriter, r *http.Request) {
-	cmd, ok := readCommand(w, r)
-	if !ok {
-		return
-	}
-
-	resp, err := h.node.Submit(cmd)
-
-	var notLeader *raft.NotLeaderError
-	switch {
-	case errors.As(err, &notLeader):
-		body := models.NotLeaderResponse{Error: notLeader.Error(), LeaderAddr: notLeader.LeaderAddr}
-		if notLeader.Known() {
-			id := notLeader.LeaderID
-			body.LeaderID = &id
-		}
-		writeJSON(w, http.StatusConflict, body)
-	case errors.Is(err, raft.ErrNodeDown):
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-	case err != nil:
-		writeError(w, http.StatusInternalServerError, err.Error())
-	case !resp.Committed || resp.Error != "":
-		writeJSON(w, http.StatusAccepted, resp) // in the log, but not (yet) committed/applied
-	default:
-		writeJSON(w, http.StatusOK, resp)
-	}
-}
-
-func (h *handlers) log(w http.ResponseWriter, _ *http.Request) {
+func (h *handlers) raftLog(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.node.Log())
 }
 
 func (h *handlers) kv(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.node.StateMachine())
+	writeJSON(w, http.StatusOK, h.ht.Snapshot())
 }
 
 func (h *handlers) experiments(w http.ResponseWriter, _ *http.Request) {
@@ -155,32 +134,6 @@ func (h *handlers) link(w http.ResponseWriter, r *http.Request, action func(int)
 		return
 	}
 	writeJSON(w, http.StatusOK, h.node.Experiments())
-}
-
-// readCommand takes the command from JSON {"command": ...} or from a plain-text body.
-func readCommand(w http.ResponseWriter, r *http.Request) (string, bool) {
-	var cmd string
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		req, ok := decode[models.CommandRequest](w, r)
-		if !ok {
-			return "", false
-		}
-		cmd = req.Command
-	} else {
-		body, err := readBody(r)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return "", false
-		}
-		cmd = body
-	}
-
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		writeError(w, http.StatusBadRequest, `empty command: send {"command": "SET x 1"}`)
-		return "", false
-	}
-	return cmd, true
 }
 
 // delay handles /admin/delay?peer=N&ms=M (M=0 removes the delay).

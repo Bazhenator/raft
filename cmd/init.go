@@ -4,12 +4,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"sort"
 	"time"
 
 	"github.com/Bazhenator/raft/internal/config"
 	"github.com/Bazhenator/raft/internal/raft"
+	"github.com/Bazhenator/raft/internal/service"
 	"github.com/Bazhenator/raft/internal/statemachine"
 	"github.com/Bazhenator/raft/internal/storage"
 	"github.com/Bazhenator/raft/internal/transport/httptransport"
@@ -29,6 +31,7 @@ type flags struct {
 	local    int
 	basePort int
 	verbose  bool
+	bind     string
 	timing   config.Timing
 }
 
@@ -48,6 +51,7 @@ func mustParseFlags() flags {
 	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 900*time.Millisecond, "min election timeout")
 	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1500*time.Millisecond, "max election timeout")
 	flag.BoolVar(&f.verbose, "verbose", false, "each heartbeat logging")
+	flag.StringVar(&f.bind, "bind", "", "host to listen on instead of the node's own; 0.0.0.0 opens the nodes to the local network (demo)")
 	flag.Parse()
 
 	if err := f.timing.Validate(); err != nil {
@@ -89,8 +93,15 @@ func mustInitApps(cluster config.Cluster, ids []int, f flags) []app {
 		}
 
 		logger := log.New(os.Stdout, fmt.Sprintf("[node %d] ", id), log.Ltime|log.Lmicroseconds)
-		node := raft.NewNode(cfg, storage.NewMemory(), statemachine.NewKV(), client, logger)
-		server := httptransport.NewServer(cfg.Addr, node, logger)
+		// Layers: storage + state machine (data) -> raft (consensus) -> service (client API) -> HTTP
+		kv := statemachine.NewKV()
+		node := raft.NewNode(cfg, storage.NewMemory(), kv, client, logger)
+		hashtable := service.NewHashtable(node, kv)
+		server := httptransport.NewServer(httptransport.ServerConfig{
+			ID:     id,
+			Listen: listenAddr(cfg.Addr, f.bind),
+			Nodes:  cluster,
+		}, node, hashtable, logger)
 
 		if err := server.Start(); err != nil {
 			log.Fatalf("Failed to start node %d: %v", id, err)
@@ -100,7 +111,45 @@ func mustInitApps(cluster config.Cluster, ids []int, f flags) []app {
 	return apps
 }
 
-func printBanner(cluster config.Cluster, ids []int) {
+// listenAddr replaces the host of addr with bind (keeps the port). Peers still talk
+// to each other by the addresses from -cluster / -local.
+func listenAddr(addr, bind string) string {
+	if bind == "" {
+		return addr
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		log.Fatalf("bad address %q: %v", addr, err)
+	}
+	return net.JoinHostPort(bind, port)
+}
+
+// lanIPs returns this machine's IPv4 addresses in local networks (192.168.x.x, 10.x.x.x, ...),
+// or any other non-loopback ones if there are none.
+func lanIPs() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var private, other []string
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP.To4() == nil || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		if ipn.IP.IsPrivate() {
+			private = append(private, ipn.IP.String())
+		} else {
+			other = append(other, ipn.IP.String())
+		}
+	}
+	if len(private) > 0 {
+		return private
+	}
+	return other
+}
+
+func printBanner(cluster config.Cluster, ids []int, f flags) {
 	fmt.Printf("=== Raft: cluster from %d nodes, quorum %d ===\n", len(cluster), cluster.Quorum())
 	for _, k := range sortedIDs(cluster) {
 		fmt.Printf("  node %d -> http://%s/status\n", k, cluster[k])
@@ -108,8 +157,21 @@ func printBanner(cluster config.Cluster, ids []int) {
 
 	first := cluster[ids[0]]
 	fmt.Printf("  notes:    curl http://%s/cluster\n", first)
-	fmt.Printf("  command:  curl -d 'SET x 1' http://<leader>/command   (log: /log, data: /kv)\n")
-	fmt.Printf("  «failing»: curl -X POST http://%s/admin/pause   (continuing: /admin/resume)\n\n", first)
+	fmt.Printf("  write:    curl -d '{\"key\":\"x\",\"value\":1}' http://%s/query   (any node)\n", first)
+	fmt.Printf("  read:     curl 'http://%s/query?key=x'   (log: /log, raft log: /raft/log, data: /kv)\n", first)
+	fmt.Printf("  «failing»: curl -X POST http://%s/admin/pause   (continuing: /admin/resume)\n", first)
+	fmt.Printf("  swagger:  http://%s/docs\n", first)
+
+	if f.bind == "0.0.0.0" || f.bind == "::" {
+		_, port, _ := net.SplitHostPort(first)
+		fmt.Println("  from other devices in the same network (Wi-Fi):")
+		for _, ip := range lanIPs() {
+			fmt.Printf("            http://%s/docs\n", net.JoinHostPort(ip, port))
+		}
+	} else {
+		fmt.Println("  (only this computer; add -bind 0.0.0.0 to open Swagger to the local network)")
+	}
+	fmt.Println()
 }
 
 func sortedIDs(cluster config.Cluster) []int {

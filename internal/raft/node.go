@@ -47,11 +47,13 @@ type Node struct {
 	votes            int               // votes got in the current election (candidate only)
 	noLeaderRounds   int               // elections started since the node last saw a leader
 	lastAck          map[int]time.Time // leader only: last successful RPC reply from each peer
-	waiters          map[int]waiter    // leader only: POST /command calls waiting for their index
+	waiters          map[int]waiter    // leader only: Submit calls waiting for their index
+	readWaiters      []*readWaiter     // leader only: ReadIndex calls waiting for their read point
+	ackedSentAt      map[int]time.Time // leader only: send time of the newest AppendEntries each peer answered
 	exp              models.Experiments
 	blocked          map[int]bool          // peers with cut link (experiments)
 	delays           map[int]time.Duration // leader: entries to these peers go late (experiments)
-	delayedInFlight  map[int]bool          // leader: a delayed AppendEntries to this peer is on its way
+	entriesInFlight  map[int]bool          // leader: an AppendEntries with entries to this peer is on its way
 }
 
 // NewNode creates a new instance of Node.
@@ -71,7 +73,7 @@ func NewNode(cfg config.Config, store Storage, sm StateMachine, transport Transp
 		blocked:   map[int]bool{},
 		delays:    map[int]time.Duration{},
 
-		delayedInFlight: map[int]bool{},
+		entriesInFlight: map[int]bool{},
 	}
 
 	n.mu.Lock()
@@ -114,6 +116,7 @@ func (n *Node) becomeFollowerLocked(term int) {
 
 	n.state = Follower
 	n.resetElectionTimerLocked()
+	n.serveReadsLocked() // not a leader anymore: waiting reads fail
 }
 
 func (n *Node) becomeLeaderLocked() {
@@ -136,6 +139,15 @@ func (n *Node) becomeLeaderLocked() {
 		n.nextIndex[id] = n.store.LastIndex() + 1
 		n.matchIndex[id] = 0
 	}
+	n.ackedSentAt = make(map[int]time.Time, len(n.cfg.Peers))
+	n.entriesInFlight = make(map[int]bool, len(n.cfg.Peers))
+
+	// §8: a no-op entry of the new term. When it is committed, all entries of previous
+	// terms are committed too (§5.4.2 forbids committing them by counting replicas),
+	// and the leader knows its commitIndex is up to date, so it can serve reads.
+	// It goes out with the first tick of the replication loop, like any other entry.
+	n.store.Append(models.LogEntry{Term: n.store.CurrentTerm(), Type: models.EntryNoOp})
+	n.logf("appended no-op at index %d (term %d)", n.store.LastIndex(), n.store.CurrentTerm())
 
 	go n.heartbeatLoop(n.store.CurrentTerm())
 }

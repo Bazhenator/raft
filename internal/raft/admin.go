@@ -23,6 +23,7 @@ func (n *Node) Pause() bool {
 	n.paused = true
 	n.state = Follower
 	n.leaderID = noLeader
+	n.failReadsLocked(ErrNodeDown)
 	n.logf("!!! FAIL SIMULATION: node is paused (dsnt answer RPC)")
 	return true
 }
