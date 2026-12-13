@@ -53,7 +53,7 @@ type Node struct {
 	exp              models.Experiments
 	blocked          map[int]bool          // peers with cut link (experiments)
 	delays           map[int]time.Duration // leader: entries to these peers go late (experiments)
-	delayedInFlight  map[int]bool          // leader: a delayed AppendEntries to this peer is on its way
+	entriesInFlight  map[int]bool          // leader: an AppendEntries with entries to this peer is on its way
 }
 
 // NewNode creates a new instance of Node.
@@ -73,7 +73,7 @@ func NewNode(cfg config.Config, store Storage, sm StateMachine, transport Transp
 		blocked:   map[int]bool{},
 		delays:    map[int]time.Duration{},
 
-		delayedInFlight: map[int]bool{},
+		entriesInFlight: map[int]bool{},
 	}
 
 	n.mu.Lock()
@@ -140,6 +140,7 @@ func (n *Node) becomeLeaderLocked() {
 		n.matchIndex[id] = 0
 	}
 	n.ackedSentAt = make(map[int]time.Time, len(n.cfg.Peers))
+	n.entriesInFlight = make(map[int]bool, len(n.cfg.Peers))
 
 	// §8: a no-op entry of the new term. When it is committed, all entries of previous
 	// terms are committed too (§5.4.2 forbids committing them by counting replicas),

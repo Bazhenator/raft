@@ -15,6 +15,8 @@ func TestParsePostBody(t *testing.T) {
 		{`{"key":"a","value":null}`, nil, `null`},
 		{`{"key":"a","value":{"x":[1,"y"]}}`, nil, `{"x":[1,"y"]}`},
 		{`{"key":"a","value":[1,2]}`, nil, `[1,2]`},
+		{`{"key":"a","value":1e400}`, nil, `1e400`},
+		{`{"key":"a","value":123456789012345678901234567890}`, nil, `123456789012345678901234567890`},
 		{`{"key":"a"}`, []string{"missing@body.value"}, ``},
 		{`{"value":"v"}`, []string{"missing@body.key"}, ``},
 		{`{}`, []string{"missing@body.key", "missing@body.value"}, ``},

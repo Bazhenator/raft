@@ -42,8 +42,17 @@ func parsePostBody(body []byte) (models.KeyValue, []validationError) {
 		return models.KeyValue{}, []validationError{missing("body")}
 	}
 
+	// UseNumber: numbers stay as text, so any size is accepted (1e400, 40-digit integers)
+	// and stored exactly as sent, not rounded to float64.
 	var raw any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	var syntax json.RawMessage
+	err := json.Unmarshal(body, &syntax) // syntax only: no number conversion, exact error offset
+	if err == nil {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		err = dec.Decode(&raw)
+	}
+	if err != nil {
 		pos := 0
 		var se *json.SyntaxError
 		if errors.As(err, &se) {

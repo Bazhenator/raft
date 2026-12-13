@@ -62,9 +62,9 @@ func (t *memTransport) Status(addr string) (models.Status, error) {
 }
 
 var testTiming = config.Timing{
-	HeartbeatInterval:  100 * time.Millisecond,
-	ElectionTimeoutMin: 400 * time.Millisecond,
-	ElectionTimeoutMax: 700 * time.Millisecond,
+	HeartbeatInterval:  10 * time.Millisecond,
+	ElectionTimeoutMin: 40 * time.Millisecond,
+	ElectionTimeoutMax: 70 * time.Millisecond,
 }
 
 func put(key, value string) []byte {

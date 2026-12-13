@@ -2,6 +2,7 @@ package httptransport
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,12 +21,17 @@ import (
 // Location = the same request on the leader (307 keeps the method and the body, so
 // POST stays POST). Invalid input gets 422 in FastAPI's format.
 
-// maxBody limits the size of a client request body.
-const maxBody = 1 << 20
+// maxBody limits the size of a client request body (large values are allowed).
+const maxBody = 64 << 20
 
 func (h *handlers) queryPost(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeDetail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("body is larger than %d MiB", maxBody>>20))
+			return
+		}
 		writeDetail(w, http.StatusBadRequest, err.Error())
 		return
 	}
