@@ -159,6 +159,8 @@ func printBanner(cluster config.Cluster, ids []int, f flags) {
 	fmt.Printf("  notes:    curl http://%s/cluster\n", first)
 	fmt.Printf("  write:    curl -d '{\"key\":\"x\",\"value\":1}' http://%s/query   (any node)\n", first)
 	fmt.Printf("  read:     curl 'http://%s/query?key=x'   (log: /log, raft log: /raft/log, data: /kv)\n", first)
+	fmt.Printf("  cas:      curl -L -d '{\"key\":\"x\",\"expected\":1,\"new\":2}' http://%s/cas\n", first)
+	fmt.Printf("  lease:    curl -L -d '{\"key\":\"job\",\"owner_id\":\"t-1\",\"ttl\":30}' http://%s/lock   (/release, debug: /leases)\n", first)
 	fmt.Printf("  «failing»: curl -X POST http://%s/admin/pause   (continuing: /admin/resume)\n", first)
 	fmt.Printf("  swagger:  http://%s/docs\n", first)
 

@@ -33,10 +33,14 @@ type Node interface {
 
 // Hashtable is the client API of the node (implemented by *service.Hashtable).
 type Hashtable interface {
-	Put(models.KeyValue) (models.KeyValue, error)
+	Put(models.KeyValue) (models.WriteResult, error)
 	Get(key string) (models.KeyValue, error)
+	CAS(models.CASInput) (models.WriteResult, error)
+	Lock(models.LockInput) (models.WriteResult, error)
+	Release(models.ReleaseInput) (models.WriteResult, error)
 	Log() []models.KeyValue
 	Snapshot() map[string]json.RawMessage
+	Leases() []models.LeaseInfo
 }
 
 // ServerConfig says where a node's HTTP server listens and what the cluster looks like.

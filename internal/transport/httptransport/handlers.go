@@ -26,9 +26,12 @@ func (h *handlers) routes() http.Handler {
 	mux.HandleFunc("GET "+pathStatus, h.status)
 	mux.HandleFunc("GET /cluster", h.cluster)
 
-	// Client API (client_openapi.json), see client_api.go
-	mux.HandleFunc("POST /query", h.queryPost)
+	// Client API (openapi_lock.json), see client_api.go
+	mux.HandleFunc("POST /query", h.queryPost())
 	mux.HandleFunc("GET /query", h.queryGet)
+	mux.HandleFunc("POST /cas", h.casPost())
+	mux.HandleFunc("POST /lock", h.lockPost())
+	mux.HandleFunc("POST /release", h.releasePost())
 	mux.HandleFunc("GET /log", h.logGet)
 
 	// Swagger UI (GET /docs) and the OpenAPI spec, see docs.go
@@ -36,9 +39,10 @@ func (h *handlers) routes() http.Handler {
 	mux.Handle("GET /docs/", h.docs.ui())
 	mux.HandleFunc("GET /openapi.json", h.docs.spec)
 
-	// Debug views of this node: Raft log with commit marks, the whole table
+	// Debug views of this node: Raft log with commit marks, the whole table, leases
 	mux.HandleFunc("GET /raft/log", h.raftLog)
 	mux.HandleFunc("GET /kv", h.kv)
+	mux.HandleFunc("GET /leases", h.leases)
 
 	// Failure simulation and experiments
 	mux.HandleFunc("POST /admin/pause", h.pause)
@@ -100,6 +104,10 @@ func (h *handlers) raftLog(w http.ResponseWriter, _ *http.Request) {
 
 func (h *handlers) kv(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.ht.Snapshot())
+}
+
+func (h *handlers) leases(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.ht.Leases())
 }
 
 func (h *handlers) experiments(w http.ResponseWriter, _ *http.Request) {

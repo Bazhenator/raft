@@ -31,7 +31,8 @@ type Storage interface {
 
 // StateMachine is what committed commands are applied to. Implemented by statemachine.KV.
 // Raft doesn't know the command format: it passes LogEntry.Command as is.
-// The result is only written to the node's log.
+// The result is opaque too: Raft writes it to the node's log and gives it back to the
+// Submit call that proposed the command (on the leader).
 type StateMachine interface {
-	Apply(command []byte) string
+	Apply(command []byte) any
 }

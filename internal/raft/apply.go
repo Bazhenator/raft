@@ -27,7 +27,13 @@ func (n *Node) clientTimeoutLocked() time.Duration {
 // applyCommittedLocked answers it through ch when the entry is applied.
 type waiter struct {
 	term int
-	ch   chan error // buffered(1): sending never blocks; nil = applied
+	ch   chan applied // buffered(1): sending never blocks
+}
+
+// applied is the answer to a waiter: the state machine's result, or why there is none.
+type applied struct {
+	result any
+	err    error
 }
 
 // Submit appends a client command to the leader's log and waits until it is applied.
@@ -39,27 +45,28 @@ type waiter struct {
 // replicates it, commits it once a majority has it (§5.3, §5.4.2) and applies it;
 // applyCommittedLocked then answers the waiter.
 //
-// Returns the index of the entry. Errors: ErrNodeDown, *NotLeaderError,
-// ErrOverwritten (another leader replaced the entry), ErrTimeout.
-func (n *Node) Submit(command []byte) (int, error) {
+// Returns the index of the entry and what StateMachine.Apply returned for it.
+// Errors: ErrNodeDown, *NotLeaderError, ErrOverwritten (another leader replaced
+// the entry), ErrTimeout (the outcome is unknown: the entry may still be applied).
+func (n *Node) Submit(command []byte) (int, any, error) {
 	n.mu.Lock()
 	if err := n.checkLeaderLocked(); err != nil {
 		n.mu.Unlock()
-		return 0, err
+		return 0, nil, err
 	}
 
 	term := n.store.CurrentTerm()
 	n.store.Append(models.LogEntry{Term: term, Type: models.EntryCommand, Command: command})
 	idx := n.store.LastIndex()
-	w := waiter{term: term, ch: make(chan error, 1)}
+	w := waiter{term: term, ch: make(chan applied, 1)}
 	n.waiters[idx] = w
 	n.logf("client command %s -> log index %d (term %d), waiting for the replication loop", command, idx, term)
 	timeout := n.clientTimeoutLocked()
 	n.mu.Unlock()
 
 	select {
-	case err := <-w.ch:
-		return idx, err
+	case a := <-w.ch:
+		return idx, a.result, a.err
 
 	case <-time.After(timeout):
 		n.mu.Lock()
@@ -70,9 +77,9 @@ func (n *Node) Submit(command []byte) (int, error) {
 		n.mu.Unlock()
 
 		if committed {
-			return idx, fmt.Errorf("%w: entry %d committed, but not applied within %s", ErrTimeout, idx, timeout)
+			return idx, nil, fmt.Errorf("%w: entry %d committed, but not applied within %s", ErrTimeout, idx, timeout)
 		}
-		return idx, fmt.Errorf("%w: entry %d not committed within %s (no majority?), it stays in the leader's log",
+		return idx, nil, fmt.Errorf("%w: entry %d not committed within %s (no majority?), it stays in the leader's log",
 			ErrTimeout, idx, timeout)
 	}
 }
@@ -91,6 +98,22 @@ func (n *Node) checkLeaderLocked() error {
 	return nil
 }
 
+// Ready returns nil if this node is the leader and has applied an entry of its own
+// term (the no-op appended on election). Until then its state machine may miss commands
+// committed by the previous leader, so it must not answer from it. Errors: ErrNodeDown,
+// *NotLeaderError, ErrNotReady.
+func (n *Node) Ready() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err := n.checkLeaderLocked(); err != nil {
+		return err
+	}
+	if t, _ := n.store.TermAt(n.lastApplied); t != n.store.CurrentTerm() {
+		return ErrNotReady
+	}
+	return nil
+}
+
 // applyCommittedLocked applies entries lastApplied+1..commitIndex to the state machine
 // and answers Submit calls waiting for them. Called right after commitIndex grows:
 // on the leader from advanceCommitLocked, on a follower from AppendEntries.
@@ -102,29 +125,30 @@ func (n *Node) applyCommittedLocked() {
 	for n.lastApplied < n.commitIndex {
 		n.lastApplied++
 		e, _ := n.store.Entry(n.lastApplied)
+		var res any
 		if e.Type == models.EntryNoOp {
 			n.logf("applied index %d (term %d): no-op", n.lastApplied, e.Term)
 		} else {
-			res := n.sm.Apply(e.Command)
-			n.logf("applied index %d (term %d): %s -> %s", n.lastApplied, e.Term, e.Command, res)
+			res = n.sm.Apply(e.Command)
+			n.logf("applied index %d (term %d): %s -> %v", n.lastApplied, e.Term, e.Command, res)
 		}
-		n.notifyWaiterLocked(n.lastApplied, e.Term)
+		n.notifyWaiterLocked(n.lastApplied, e.Term, res)
 	}
 	n.serveReadsLocked() // reads may be waiting for lastApplied to reach their read point
 }
 
 // notifyWaiterLocked wakes the Submit call waiting for entry idx, if there is one.
 // If the entry at idx has another term, a different leader has put another command there.
-func (n *Node) notifyWaiterLocked(idx, term int) {
+func (n *Node) notifyWaiterLocked(idx, term int, result any) {
 	w, ok := n.waiters[idx]
 	if !ok {
 		return
 	}
 	delete(n.waiters, idx)
 	if w.term == term {
-		w.ch <- nil
+		w.ch <- applied{result: result}
 	} else {
-		w.ch <- errOverwritten(idx)
+		w.ch <- applied{err: errOverwritten(idx)}
 	}
 }
 
@@ -133,7 +157,7 @@ func (n *Node) failWaitersFromLocked(from int) {
 	for idx, w := range n.waiters {
 		if idx >= from {
 			delete(n.waiters, idx)
-			w.ch <- errOverwritten(idx)
+			w.ch <- applied{err: errOverwritten(idx)}
 		}
 	}
 }
