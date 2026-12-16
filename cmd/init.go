@@ -18,7 +18,7 @@ import (
 )
 
 // rpcTimeout bounds every HTTP call to another node.
-const rpcTimeout = 300 * time.Millisecond
+const rpcTimeout = 100 * time.Millisecond
 
 const usage = `Usage:
   go run ./cmd -local 5
@@ -47,9 +47,9 @@ func mustParseFlags() flags {
 	flag.StringVar(&f.cluster, "cluster", "", "all nodes: 1=127.0.0.1:8001,2=127.0.0.1:8002,...")
 	flag.IntVar(&f.local, "local", 0, "starting N nodes in single process (for demo)")
 	flag.IntVar(&f.basePort, "base-port", 8001, "first port for -local")
-	flag.DurationVar(&f.timing.HeartbeatInterval, "heartbeat", 150*time.Millisecond, "leader's heartbeat")
-	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 900*time.Millisecond, "min election timeout")
-	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1500*time.Millisecond, "max election timeout")
+	flag.DurationVar(&f.timing.HeartbeatInterval, "heartbeat", 25*time.Millisecond, "leader's heartbeat")
+	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 500*time.Millisecond, "min election timeout")
+	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1000*time.Millisecond, "max election timeout")
 	flag.BoolVar(&f.verbose, "verbose", false, "each heartbeat logging")
 	flag.StringVar(&f.bind, "bind", "", "host to listen on instead of the node's own; 0.0.0.0 opens the nodes to the local network (demo)")
 	flag.Parse()

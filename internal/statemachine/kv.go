@@ -21,7 +21,7 @@ import (
 // another owner. It covers clock skew between nodes: a new leader whose clock is ahead
 // must not hand out the key before the old owner's deadline. The old owner can't renew
 // in this window either, so the key is just unavailable for a while.
-const DefaultLeaseGrace = time.Second
+const DefaultLeaseGrace = 250 * time.Millisecond
 
 // KV is the hash table and the leases. Safe for concurrent use: raft.Node applies
 // commands while the service layer reads.

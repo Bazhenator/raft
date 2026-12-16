@@ -294,3 +294,44 @@ func TestSubmitResultAndReady(t *testing.T) {
 		t.Fatalf("put: %v %v", res, err)
 	}
 }
+
+// The log is in memory only, so a restarted node comes back empty. The leader must
+// notice it (the follower rejects below its old matchIndex) and send the whole log again.
+func TestRestartedFollowerCatchesUp(t *testing.T) {
+	nodes, tr, _ := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+	for i := 0; i < 5; i++ {
+		if _, _, err := leader.Submit(put(fmt.Sprintf("k%d", i), "v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var f *Node
+	for _, n := range nodes {
+		if n != leader {
+			f = n
+			break
+		}
+	}
+	for round := 0; round < 2; round++ { // twice: the second restart used to get stuck
+		f.Stop()
+		fresh := NewNode(f.cfg, storage.NewMemory(), statemachine.NewKV(), tr, log.New(io.Discard, "", 0))
+		tr.mu.Lock()
+		tr.nodes[f.cfg.Addr] = fresh
+		tr.mu.Unlock()
+		fresh.Start()
+		t.Cleanup(fresh.Stop)
+		f = fresh
+
+		if _, _, err := leader.Submit(put(fmt.Sprintf("after%d", round), "v")); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for f.Status().LogLength != leader.Status().LogLength {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: restarted node has %d entries, leader %d", round, f.Status().LogLength, leader.Status().LogLength)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}

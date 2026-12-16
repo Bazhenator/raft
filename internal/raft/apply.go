@@ -60,7 +60,7 @@ func (n *Node) Submit(command []byte) (int, any, error) {
 	idx := n.store.LastIndex()
 	w := waiter{term: term, ch: make(chan applied, 1)}
 	n.waiters[idx] = w
-	n.logf("client command %s -> log index %d (term %d), waiting for the replication loop", command, idx, term)
+	n.logf("client command %s -> log index %d (term %d), waiting for the replication loop", short(command), idx, term)
 	timeout := n.clientTimeoutLocked()
 	n.mu.Unlock()
 
@@ -130,7 +130,7 @@ func (n *Node) applyCommittedLocked() {
 			n.logf("applied index %d (term %d): no-op", n.lastApplied, e.Term)
 		} else {
 			res = n.sm.Apply(e.Command)
-			n.logf("applied index %d (term %d): %s -> %v", n.lastApplied, e.Term, e.Command, res)
+			n.logf("applied index %d (term %d): %s -> %v", n.lastApplied, e.Term, short(e.Command), res)
 		}
 		n.notifyWaiterLocked(n.lastApplied, e.Term, res)
 	}
@@ -164,4 +164,16 @@ func (n *Node) failWaitersFromLocked(from int) {
 
 func errOverwritten(idx int) error {
 	return fmt.Errorf("%w: entry %d is lost, retry the command", ErrOverwritten, idx)
+}
+
+// maxLoggedCommand is how much of a command goes to the node's log.
+const maxLoggedCommand = 200
+
+// short cuts a command for the log. Printing a multi-megabyte value under n.mu (to a
+// terminal it takes seconds) would block heartbeats and cause needless elections.
+func short(cmd []byte) string {
+	if len(cmd) <= maxLoggedCommand {
+		return string(cmd)
+	}
+	return fmt.Sprintf("%s... (%d bytes)", cmd[:maxLoggedCommand], len(cmd))
 }
