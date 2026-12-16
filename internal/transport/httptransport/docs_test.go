@@ -31,7 +31,7 @@ func TestOpenAPIServers(t *testing.T) {
 			t.Fatalf("servers %+v, want %v", spec.Servers, want)
 		}
 	}
-	for _, p := range []string{"/query", "/log"} {
+	for _, p := range []string{"/query", "/cas", "/lock", "/release", "/log"} {
 		if _, ok := spec.Paths[p]; !ok {
 			t.Fatalf("no %s in the spec", p)
 		}

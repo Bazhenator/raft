@@ -18,7 +18,7 @@ import (
 )
 
 // rpcTimeout bounds every HTTP call to another node.
-const rpcTimeout = 300 * time.Millisecond
+const rpcTimeout = 100 * time.Millisecond
 
 const usage = `Usage:
   go run ./cmd -local 5
@@ -47,9 +47,9 @@ func mustParseFlags() flags {
 	flag.StringVar(&f.cluster, "cluster", "", "all nodes: 1=127.0.0.1:8001,2=127.0.0.1:8002,...")
 	flag.IntVar(&f.local, "local", 0, "starting N nodes in single process (for demo)")
 	flag.IntVar(&f.basePort, "base-port", 8001, "first port for -local")
-	flag.DurationVar(&f.timing.HeartbeatInterval, "heartbeat", 150*time.Millisecond, "leader's heartbeat")
-	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 900*time.Millisecond, "min election timeout")
-	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1500*time.Millisecond, "max election timeout")
+	flag.DurationVar(&f.timing.HeartbeatInterval, "heartbeat", 25*time.Millisecond, "leader's heartbeat")
+	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 500*time.Millisecond, "min election timeout")
+	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1000*time.Millisecond, "max election timeout")
 	flag.BoolVar(&f.verbose, "verbose", false, "each heartbeat logging")
 	flag.StringVar(&f.bind, "bind", "", "host to listen on instead of the node's own; 0.0.0.0 opens the nodes to the local network (demo)")
 	flag.Parse()
@@ -159,6 +159,8 @@ func printBanner(cluster config.Cluster, ids []int, f flags) {
 	fmt.Printf("  notes:    curl http://%s/cluster\n", first)
 	fmt.Printf("  write:    curl -d '{\"key\":\"x\",\"value\":1}' http://%s/query   (any node)\n", first)
 	fmt.Printf("  read:     curl 'http://%s/query?key=x'   (log: /log, raft log: /raft/log, data: /kv)\n", first)
+	fmt.Printf("  cas:      curl -L -d '{\"key\":\"x\",\"expected\":1,\"new\":2}' http://%s/cas\n", first)
+	fmt.Printf("  lease:    curl -L -d '{\"key\":\"job\",\"owner_id\":\"t-1\",\"ttl\":30}' http://%s/lock   (/release, debug: /leases)\n", first)
 	fmt.Printf("  «failing»: curl -X POST http://%s/admin/pause   (continuing: /admin/resume)\n", first)
 	fmt.Printf("  swagger:  http://%s/docs\n", first)
 

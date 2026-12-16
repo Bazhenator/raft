@@ -122,6 +122,15 @@ func (n *Node) replicateTo(r appendRequest) {
 	if r.args.PrevLogIndex+1 != n.nextIndex[r.id] || reply.ConflictIndex <= 0 {
 		return
 	}
+	// A live follower never rejects at or below its matchIndex: those entries are in its log.
+	// Ours is in memory only, so such a reject means the follower restarted and lost its
+	// log. Forget what it had, otherwise nextIndex would stay above its empty log forever
+	// and it would never get the entries again.
+	if reply.ConflictIndex <= n.matchIndex[r.id] {
+		n.logf("node %d lost its log (restarted?): has entries only before %d, matchIndex %d -> %d",
+			r.id, reply.ConflictIndex, n.matchIndex[r.id], reply.ConflictIndex-1)
+		n.matchIndex[r.id] = reply.ConflictIndex - 1
+	}
 	next := max(reply.ConflictIndex, n.matchIndex[r.id]+1, 1)
 	if next < n.nextIndex[r.id] {
 		n.logf("node %d: log mismatch at index %d -> nextIndex %d", r.id, r.args.PrevLogIndex, next)

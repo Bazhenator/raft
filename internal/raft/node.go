@@ -24,6 +24,7 @@ type Node struct {
 	logger    *log.Logger
 	transport Transport
 	stop      chan struct{}
+	stopOnce  sync.Once
 
 	// "Persistent" state of the paper: currentTerm, votedFor, log.
 	// Here it is kept in memory only (storage.Memory), nothing is written to disk.
@@ -92,7 +93,8 @@ func (n *Node) Start() {
 	go n.electionLoop()
 }
 
-func (n *Node) Stop() { close(n.stop) }
+// Stop stops the node's loops. Calling it again does nothing.
+func (n *Node) Stop() { n.stopOnce.Do(func() { close(n.stop) }) }
 
 // clusterSize is N: peers + this node.
 func (n *Node) clusterSize() int { return len(n.cfg.Peers) + 1 }

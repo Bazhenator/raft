@@ -8,46 +8,77 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Bazhenator/raft/internal/models"
 	"github.com/Bazhenator/raft/internal/raft"
+	"github.com/Bazhenator/raft/internal/service"
 )
 
-// Client API from client_openapi.json:
+// Client API (openapi_lock.json):
 //
-//	POST /query  {"key": "...", "value": <any JSON>}  write through the Raft log
-//	GET  /query?key=...                              linearizable read -> {"key", "value"}
-//	GET  /log                                        client commands of this node's log
+//	POST /query    {"key", "value": <any JSON>}           unconditional write
+//	GET  /query?key=...                                   read -> {"key", "value"}; 404 if no key
+//	POST /cas      {"key", "expected", "new"}             compare-and-swap
+//	POST /lock     {"key", "owner_id", "ttl"}             acquire or renew a lease
+//	POST /release  {"key", "owner_id"}                    release own lease
+//	GET  /log                                             puts of this node's log
 //
-// Any node accepts POST/GET /query: a follower answers 307 Temporary Redirect with
-// Location = the same request on the leader (307 keeps the method and the body, so
-// POST stays POST). Invalid input gets 422 in FastAPI's format.
+// Every applied POST answers 200 {"leader_log_index": N}. Any node accepts the requests:
+// a follower answers 307 Temporary Redirect with Location = the same request on the
+// leader (307 keeps the method and the body). Errors are {"error": "<code>"}, invalid
+// input gets 422 in FastAPI's format.
 
 // maxBody limits the size of a client request body (large values are allowed).
 const maxBody = 64 << 20
 
-func (h *handlers) queryPost(w http.ResponseWriter, r *http.Request) {
+// Error codes of the contract.
+const (
+	codeLeaderUnknown  = "leader_unknown"   // 503: not accepted, no leader known
+	codeLeaderNotReady = "leader_not_ready" // 503: not accepted, new leader catching up
+	codeApplyTimeout   = "apply_timeout"    // 503: outcome unknown
+	codeEntryLost      = "entry_lost"       // 409: not applied, replaced by another leader
+)
+
+// readBody reads a client request body. On error it answers and returns ok=false.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeDetail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("body is larger than %d MiB", maxBody>>20))
-			return
+			return nil, false
 		}
 		writeDetail(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, false
 	}
-	in, verrs := parsePostBody(body)
-	if len(verrs) > 0 {
-		writeValidation(w, verrs)
-		return
-	}
-
-	out, err := h.ht.Put(in)
-	if err != nil {
-		h.clientError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
+	return body, true
 }
+
+// post is the common path of every client POST: read and validate the body,
+// call the service, answer 200 with the log index or map the error.
+func post[T any](h *handlers, parse func([]byte) (T, []validationError), call func(T) (models.WriteResult, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, ok := readBody(w, r)
+		if !ok {
+			return
+		}
+		in, verrs := parse(body)
+		if len(verrs) > 0 {
+			writeValidation(w, verrs)
+			return
+		}
+		out, err := call(in)
+		if err != nil {
+			h.clientError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+func (h *handlers) queryPost() http.HandlerFunc   { return post(h, parsePostBody, h.ht.Put) }
+func (h *handlers) casPost() http.HandlerFunc     { return post(h, parseCASBody, h.ht.CAS) }
+func (h *handlers) lockPost() http.HandlerFunc    { return post(h, parseLockBody, h.ht.Lock) }
+func (h *handlers) releasePost() http.HandlerFunc { return post(h, parseReleaseBody, h.ht.Release) }
 
 func (h *handlers) queryGet(w http.ResponseWriter, r *http.Request) {
 	key, verrs := parseKeyQuery(r.URL.Query())
@@ -58,6 +89,10 @@ func (h *handlers) queryGet(w http.ResponseWriter, r *http.Request) {
 
 	out, err := h.ht.Get(key)
 	if err != nil {
+		if errors.Is(err, raft.ErrTimeout) { // leadership not confirmed: nothing was changed
+			writeError(w, http.StatusServiceUnavailable, codeLeaderUnknown)
+			return
+		}
 		h.clientError(w, r, err)
 		return
 	}
@@ -76,13 +111,22 @@ func (h *handlers) clientError(w http.ResponseWriter, r *http.Request, err error
 	case errors.As(err, &notLeader) && notLeader.Known():
 		redirectToLeader(w, r, notLeader.LeaderAddr)
 	case errors.As(err, &notLeader), errors.Is(err, raft.ErrNodeDown):
-		writeDetail(w, http.StatusServiceUnavailable, err.Error()) // no leader now: retry later
-	case errors.Is(err, raft.ErrOverwritten):
-		writeDetail(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusServiceUnavailable, codeLeaderUnknown)
+	case errors.Is(err, raft.ErrNotReady):
+		writeError(w, http.StatusServiceUnavailable, codeLeaderNotReady)
 	case errors.Is(err, raft.ErrTimeout):
-		writeDetail(w, http.StatusGatewayTimeout, err.Error())
+		writeError(w, http.StatusServiceUnavailable, codeApplyTimeout)
+	case errors.Is(err, raft.ErrOverwritten):
+		writeError(w, http.StatusConflict, codeEntryLost)
+
+	case errors.Is(err, service.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, service.ErrMismatch), errors.Is(err, service.ErrLeaseHeld),
+		errors.Is(err, service.ErrOwnerRetired), errors.Is(err, service.ErrLeaseChanged):
+		writeError(w, http.StatusPreconditionFailed, err.Error())
+
 	default:
-		writeDetail(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }
 

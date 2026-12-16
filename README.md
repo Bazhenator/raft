@@ -6,6 +6,7 @@ now available:
 - REST status collecting
 - Log replication: nextIndex/matchIndex, commit rule, no-op on election, state machine (hash table)
 - Client API (client_openapi.json): POST/GET /query, GET /log; linearizable reads (ReadIndex), 307 redirect to the leader
+- CAS and key leases (openapi_lock.json): POST /cas, /lock, /release; writes return leader_log_index
 - Experiment switches in /admin
 
 ## Fast start
@@ -23,18 +24,45 @@ now available:
 Prettifier: `curl -s localhost:8002/cluster | jq`.
 Убить кворум (уронить 3 из 5 узлов) -> лидера не будет.
 
-## Клиентское API (этап 3, `client_openapi.json`)
+## Клиентское API (этап 4, `openapi_lock.json`)
 
-Реплицируемая хэш-таблица: ключ — строка, значение — любой JSON (строка, число, массив, объект, null).
-Запрос можно слать на **любой** узел: follower отвечает `307 Temporary Redirect` на лидера (curl: флаг `-L`, Swagger и браузер переходят сами).
+Реплицируемая хэш-таблица: ключ — строка, значение — любой JSON (строка, число, массив, объект, null),
+плюс CAS и аренда ключей. Запрос можно слать на **любой** узел: follower отвечает `307 Temporary Redirect`
+на лидера (curl: флаг `-L`, Swagger и браузер переходят сами).
 
-    curl -d '{"key":"x","value":1}' localhost:8001/query          # запись: 200 {"key":"x","value":1} после коммита
-    curl 'localhost:8001/query?key=x'                             # чтение: 200 {"key":"x","value":1} (нет ключа -> value null)
-    curl localhost:8001/log                                       # команды из лога ЭТОГО узла: [{"key","value"}, ...], без no-op
-    curl -d '{"key":"x"}' localhost:8001/query                    # 422 {"detail":[{"loc":["body","value"],"type":"missing",...}]}
+    curl -L -d '{"key":"x","value":1}' localhost:8001/query                       # 200 {"leader_log_index":2}
+    curl -L 'localhost:8001/query?key=x'                                          # 200 {"key":"x","value":1}; нет ключа -> 404 not_found
+    curl -L -d '{"key":"x","expected":1,"new":{"a":[1,2]}}' localhost:8001/cas    # 200; не совпало -> 412 mismatch; нет ключа -> 404
+    curl -L -d '{"key":"job","owner_id":"t-1","ttl":30}' localhost:8001/lock      # захват / продление; занят -> 412 lease_held
+    curl -L -d '{"key":"job","owner_id":"t-1"}' localhost:8001/release           # освобождение; токен больше не годится
+    curl localhost:8001/log                                                       # put-команды из лога ЭТОГО узла, без no-op
+    curl -d '{"key":"x"}' localhost:8001/query                                    # 422 в формате FastAPI
 
-Ошибки вне спецификации: 503 — лидера сейчас нет (выборы) или узел на паузе; 504 — запись не закоммитилась
-за ~2.3 с (нет большинства), она остаётся в логе лидера; 409 — запись перезаписал другой лидер, повторить.
+Ошибки — `{"error": "<код>"}`:
+
+| Код | Когда |
+|---|---|
+| 404 `not_found` | GET /query, /cas: ключа нет (сохранённый `null` — это значение, 200) |
+| 409 `entry_lost` | запись вытеснил новый лидер, команда не применена |
+| 412 `mismatch` | /cas: значение не равно `expected`, ничего не изменено |
+| 412 `lease_held` | /lock: ключ арендован другим владельцем |
+| 412 `owner_retired` | /lock, /release: аренда этого токена истекла или освобождена |
+| 412 `lease_changed` | /release: версия аренды изменилась, пока шёл запрос; ничего не освобождено |
+| 503 `leader_unknown` | лидера нет (выборы) или узел на паузе: команда не принята |
+| 503 `leader_not_ready` | /lock, /release: новый лидер ещё не применил запись своего терма |
+| 503 `apply_timeout` | исход неизвестен: команда может ещё примениться; POST не повторять автоматически |
+
+**CAS.** Сравнение и замена выполняются в state machine при применении команды, поэтому атомарны.
+Сравнение JSON структурное: порядок полей объекта не важен, порядок массива важен, `true` не равно `1`,
+`1` равно `1.0`, `expected: null` совпадает только с сохранённым `null`. Отсутствующий ключ CAS не создаёт.
+
+**Аренда.** Имена аренд — отдельное пространство: аренда `x` и KV-ключ `x` не связаны.
+Лидер кладёт в команду `/lock` и `/release` своё время (`now_ns`), и все реплики решают по нему одинаково.
+Часы state machine — максимум из увиденных `now_ns`, назад не идут. Аренда кончается в `now + ttl`; клиент
+начал отсчёт до отправки, поэтому его дедлайн не позже нашего. После срока ключ ещё `DefaultLeaseGrace` (0.25 с)
+не отдаётся другому владельцу — запас на расхождение часов узлов; продлить в это время тоже нельзя.
+`owner_id` — одноразовый токен: после освобождения или истечения он получает `owner_retired`.
+`GET /leases` показывает аренды узла (отладка).
 
 **Swagger UI:** `http://localhost:8001/docs` (на любом узле). Сверху в списке **Servers** выбирается узел, кнопка
 **Try it out → Execute** отправляет запрос. Всё встроено в бинарник, интернет не нужен.
@@ -46,9 +74,9 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 В баннере появятся адреса вида `http://192.168.1.5:8001/docs`, их можно открыть с телефона или ноутбука одногруппника.
 Подробнее и что делать, если не открывается: `docs/klientskoe-api.md`, раздел «Swagger и демонстрация».
 
-Отладочные ручки: `GET /raft/log` (лог узла: index, term, type, command, committed, applied), `GET /kv` (вся таблица узла).
+Отладочные ручки: `GET /raft/log` (лог узла: index, term, type, command, committed, applied), `GET /kv` (вся таблица узла), `GET /leases` (аренды узла).
 
-Подробно, как устроено (слои, ReadIndex, no-op, редирект на лидера): `docs/klientskoe-api.md`.
+Подробно, как устроено (слои, ReadIndex, no-op, редирект на лидера): `docs/klientskoe-api.md`; CAS и аренды: `docs/cas-i-arenda.md`.
 
 Правило коммита (§5.3, §5.4.2): лидер двигает commitIndex на N, если N есть у большинства
 (matchIndex) и log[N].term == currentTerm. Новый лидер сразу дописывает пустую запись no-op (индекс 1 в новом
@@ -102,8 +130,13 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
 
 ## Флаги
 
-    -heartbeat 150ms   -election-min 600ms   -election-max 1200ms   -verbose
+    -heartbeat 25ms   -election-min 500ms   -election-max 1000ms   -verbose     (значения по умолчанию)
     (в статье: 150–300ms)
+
+Heartbeat маленький, чтобы тесты клиента шли быстро: запись и чтение ~25–50 мс. Таймаут выборов
+с запасом: пока узел разбирает значение в десятки мегабайт, heartbeat может опоздать, и короткий
+таймаут вызвал бы лишние выборы. `apply_timeout` — через ~2 с. Для плохого Wi-Fi:
+`-heartbeat 50ms -election-min 1s -election-max 2s`.
 
 ## Структура
 
@@ -116,14 +149,22 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
       config/config.go         — Config узла, Timing (таймауты), разбор -cluster / -local
       models/                  — чистые структуры данных: RPC, LogEntry, ответы /status и /cluster
       storage/memory.go        — слой данных: currentTerm, votedFor, log[] (только в памяти, без диска)
-      statemachine/kv.go       — state machine: хэш-таблица key -> JSON и формат её команды put
-      service/hashtable.go     — клиентское API: Put (через лог), Get (ReadIndex), Log (команды из лога)
+      statemachine/            — state machine (детерминированная, без локальных часов)
+        command.go             — формат команд в логе: put, cas, lock, release
+        kv.go                  — хэш-таблица key -> JSON, Apply, CAS
+        jsoneq.go              — структурное сравнение JSON для CAS
+        lease.go               — аренды: захват, продление, освобождение, отозванные токены
+        result.go              — результаты применения (ok, not_found, mismatch, lease_held, ...)
+      service/                 — клиентское API, про HTTP ничего не знает
+        hashtable.go           — Put, CAS (через лог), Get (ReadIndex), Log; результат apply -> ошибка
+        lease.go               — Lock, Release: время лидера в команде, проверка готовности лидера
+        errors.go              — ErrNotFound, ErrMismatch, ErrLeaseHeld, ErrOwnerRetired, ErrLeaseChanged
       raft/                    — слой логики, про HTTP ничего не знает
         node.go                — Node, конструктор, переходы Follower/Leader, таймер выборов
         election.go            — выборы (§5.2)
         heartbeat.go           — цикл лидера (heartbeat = AppendEntries), CheckQuorum; клиент его не будит
         replication.go         — nextIndex/matchIndex, ответы AppendEntries, правило коммита
-        apply.go               — Submit (запись команды и ожидание), применение к state machine
+        apply.go               — Submit (запись команды, ожидание и результат Apply), Ready, применение к state machine
         read.go                — ReadIndex: линеаризуемое чтение без записи в лог
         rpc.go                 — обработка RequestVote / AppendEntries на получателе
         admin.go               — Pause / Resume, выключатели экспериментов, блокировка каналов
@@ -133,7 +174,7 @@ Prettifier: `curl -s localhost:8002/cluster | jq`.
       transport/httptransport/ — транспортный слой
         server.go              — HTTP-сервер узла
         handlers.go            — маршруты: Raft RPC, статус, отладка, /admin
-        client_api.go          — POST/GET /query, GET /log, редирект 307 на лидера
+        client_api.go          — POST/GET /query, /cas, /lock, /release, GET /log, коды ошибок, редирект 307
         validation.go          — проверка тела и параметров, ответ 422 в формате FastAPI
         docs.go                — Swagger UI (/docs), /openapi.json со всеми узлами, CORS
         apidocs/               — openapi.json и файлы Swagger UI (встраиваются через go:embed)

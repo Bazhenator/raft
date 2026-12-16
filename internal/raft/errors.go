@@ -16,6 +16,8 @@ var (
 	ErrConflict = errors.New("conflict")
 	// ErrTimeout is returned by Submit/ReadIndex when the wait is over.
 	ErrTimeout = errors.New("timeout")
+	// ErrNotReady is returned by Ready while a new leader hasn't applied an entry of its term.
+	ErrNotReady = errors.New("leader is not ready yet")
 	// ErrOverwritten is returned by Submit when another leader replaced the entry.
 	ErrOverwritten = errors.New("entry overwritten by another leader")
 )

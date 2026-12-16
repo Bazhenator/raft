@@ -124,7 +124,7 @@ func TestReplicationThreeNodes(t *testing.T) {
 	leader := waitLeader(t, nodes)
 
 	for i := 0; i < 3; i++ {
-		if _, err := leader.Submit(put(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))); err != nil {
+		if _, _, err := leader.Submit(put(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))); err != nil {
 			t.Fatalf("submit %d: %v", i, err)
 		}
 	}
@@ -162,7 +162,7 @@ func TestClientDoesNotTriggerReplication(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if _, err := leader.Submit(put(fmt.Sprintf("c%d", i), "x")); err == nil {
+			if _, _, err := leader.Submit(put(fmt.Sprintf("c%d", i), "x")); err == nil {
 				committed.Add(1)
 			}
 		}(i)
@@ -191,7 +191,7 @@ func TestOneNodeClusterCommitsViaLoop(t *testing.T) {
 	nodes, _, kvs := startCluster(t, 1)
 	leader := waitLeader(t, nodes)
 
-	if _, err := leader.Submit(put("x", "1")); err != nil {
+	if _, _, err := leader.Submit(put("x", "1")); err != nil {
 		t.Fatalf("one-node cluster must still commit via its loop: %v", err)
 	}
 	if err := leader.ReadIndex(); err != nil {
@@ -224,7 +224,7 @@ func TestReadIndex(t *testing.T) {
 	nodes, _, kvs := startCluster(t, 3)
 	leader := waitLeader(t, nodes)
 
-	if _, err := leader.Submit(put("r", "42")); err != nil {
+	if _, _, err := leader.Submit(put("r", "42")); err != nil {
 		t.Fatal(err)
 	}
 	if err := leader.ReadIndex(); err != nil {
@@ -248,7 +248,7 @@ func TestReadIndex(t *testing.T) {
 func TestReadIndexNeedsMajority(t *testing.T) {
 	nodes, _, _ := startCluster(t, 3)
 	leader := waitLeader(t, nodes)
-	if _, err := leader.Submit(put("a", "1")); err != nil {
+	if _, _, err := leader.Submit(put("a", "1")); err != nil {
 		t.Fatal(err)
 	}
 	for id := range leader.cfg.Peers {
@@ -261,5 +261,77 @@ func TestReadIndexNeedsMajority(t *testing.T) {
 	var nl *NotLeaderError
 	if err == nil || !(errors.Is(err, ErrTimeout) || errors.As(err, &nl)) {
 		t.Fatalf("isolated leader served a read: err=%v", err)
+	}
+}
+
+// Submit gives back what the state machine returned; Ready says when a new leader
+// has applied an entry of its term.
+func TestSubmitResultAndReady(t *testing.T) {
+	nodes, _, _ := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for leader.Ready() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("leader not ready: %v", leader.Ready())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, n := range nodes {
+		var nl *NotLeaderError
+		if n != leader && !errors.As(n.Ready(), &nl) {
+			t.Fatalf("follower Ready: %v", n.Ready())
+		}
+	}
+
+	cas, _ := statemachine.EncodeCAS("nope", json.RawMessage(`null`), json.RawMessage(`1`))
+	idx, res, err := leader.Submit(cas)
+	if err != nil || res != statemachine.NotFound || idx == 0 {
+		t.Fatalf("cas on a missing key: idx %d, result %v, err %v", idx, res, err)
+	}
+	_, res, err = leader.Submit(put("k", "v"))
+	if err != nil || res != statemachine.OK {
+		t.Fatalf("put: %v %v", res, err)
+	}
+}
+
+// The log is in memory only, so a restarted node comes back empty. The leader must
+// notice it (the follower rejects below its old matchIndex) and send the whole log again.
+func TestRestartedFollowerCatchesUp(t *testing.T) {
+	nodes, tr, _ := startCluster(t, 3)
+	leader := waitLeader(t, nodes)
+	for i := 0; i < 5; i++ {
+		if _, _, err := leader.Submit(put(fmt.Sprintf("k%d", i), "v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var f *Node
+	for _, n := range nodes {
+		if n != leader {
+			f = n
+			break
+		}
+	}
+	for round := 0; round < 2; round++ { // twice: the second restart used to get stuck
+		f.Stop()
+		fresh := NewNode(f.cfg, storage.NewMemory(), statemachine.NewKV(), tr, log.New(io.Discard, "", 0))
+		tr.mu.Lock()
+		tr.nodes[f.cfg.Addr] = fresh
+		tr.mu.Unlock()
+		fresh.Start()
+		t.Cleanup(fresh.Stop)
+		f = fresh
+
+		if _, _, err := leader.Submit(put(fmt.Sprintf("after%d", round), "v")); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for f.Status().LogLength != leader.Status().LogLength {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: restarted node has %d entries, leader %d", round, f.Status().LogLength, leader.Status().LogLength)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 }
