@@ -15,12 +15,13 @@ func main() {
 	apps := mustInitApps(cluster, ids, f)
 	printBanner(cluster, ids, f)
 
-	for _, a := range apps {
-		a.node.Start()
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	for _, a := range apps {
+		a.node.Start()
+		a.client.KeepConnected(ctx, a.peers, peerCheckInterval)
+	}
 	<-ctx.Done()
 
 	fmt.Println("\nraft stopped...")

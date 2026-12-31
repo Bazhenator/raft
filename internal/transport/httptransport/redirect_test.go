@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/Bazhenator/raft/internal/raft"
 )
 
 func TestRedirectToLeader(t *testing.T) {
@@ -20,5 +22,17 @@ func TestRedirectToLeader(t *testing.T) {
 		if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != c.want {
 			t.Fatalf("%+v: %d %q", c, w.Code, w.Header().Get("Location"))
 		}
+	}
+}
+
+// Nodes behind a proxy: a follower sends the client to the leader's advertised address.
+func TestRedirectToAdvertisedAddress(t *testing.T) {
+	h := &handlers{advertise: map[int]string{3: "10.0.0.5:9003"}}
+	r := httptest.NewRequest(http.MethodPost, "/cas", nil)
+	r.Host = "10.0.0.5:9001"
+	w := httptest.NewRecorder()
+	h.clientError(w, r, &raft.NotLeaderError{LeaderID: 3, LeaderAddr: "127.0.0.1:8003"})
+	if got := w.Header().Get("Location"); w.Code != http.StatusTemporaryRedirect || got != "http://10.0.0.5:9003/cas" {
+		t.Fatalf("%d %q", w.Code, got)
 	}
 }

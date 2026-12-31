@@ -17,7 +17,7 @@ import (
 // Lock acquires a free key or renews the owner's lease for in.TTL seconds.
 // Errors: ErrLeaseHeld, ErrOwnerRetired, raft.ErrNotReady and Raft errors.
 func (h *Hashtable) Lock(in models.LockInput) (models.WriteResult, error) {
-	if err := h.raft.Ready(); err != nil {
+	if err := h.withLeader(h.raft.Ready); err != nil {
 		return models.WriteResult{}, err
 	}
 	ttl := time.Duration(in.TTL * float64(time.Second))
@@ -33,7 +33,7 @@ func (h *Hashtable) Lock(in models.LockInput) (models.WriteResult, error) {
 // released (ErrLeaseChanged). Errors: ErrOwnerRetired, ErrLeaseChanged,
 // raft.ErrNotReady and Raft errors.
 func (h *Hashtable) Release(in models.ReleaseInput) (models.WriteResult, error) {
-	if err := h.raft.Ready(); err != nil {
+	if err := h.withLeader(h.raft.Ready); err != nil {
 		return models.WriteResult{}, err
 	}
 	version := h.store.LeaseVersion(in.Key, in.OwnerID)

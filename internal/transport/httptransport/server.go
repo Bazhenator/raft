@@ -51,6 +51,9 @@ type ServerConfig struct {
 	Listen string
 	// Nodes is the whole cluster: id -> host:port. Swagger UI offers each node as a server.
 	Nodes map[int]string
+	// Advertise is the address clients reach each node by, if it is not the one in Nodes
+	// (the nodes are behind a proxy): id -> host:port. It goes to Location of a 307 as is.
+	Advertise map[int]string
 }
 
 // Server is the HTTP server of one node.
@@ -66,6 +69,8 @@ func NewServer(cfg ServerConfig, node Node, ht Hashtable, logger *log.Logger) *S
 		node: node,
 		ht:   ht,
 		docs: newAPIDocs(cfg.ID, cfg.Nodes),
+
+		advertise: cfg.Advertise,
 	}
 	return &Server{
 		addr:   cfg.Listen,
