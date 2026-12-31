@@ -42,10 +42,12 @@ type Hashtable struct {
 	raft  Raft
 	store Store
 	now   func() time.Time // leader's clock for lease commands
+
+	leaderWait time.Duration // see withLeader
 }
 
 func NewHashtable(r Raft, s Store) *Hashtable {
-	return &Hashtable{raft: r, store: s, now: time.Now}
+	return &Hashtable{raft: r, store: s, now: time.Now, leaderWait: defaultLeaderWait}
 }
 
 // Put writes value under key through the Raft log. It returns after the write
@@ -74,7 +76,7 @@ func (h *Hashtable) CAS(in models.CASInput) (models.WriteResult, error) {
 // (a stored null is a value). The read is linearizable: it sees every write
 // that finished before Get was called.
 func (h *Hashtable) Get(key string) (models.KeyValue, error) {
-	if err := h.raft.ReadIndex(); err != nil {
+	if err := h.withLeader(h.raft.ReadIndex); err != nil {
 		return models.KeyValue{}, err
 	}
 	v, ok := h.store.Get(key)
@@ -86,7 +88,12 @@ func (h *Hashtable) Get(key string) (models.KeyValue, error) {
 
 // submit proposes cmd and turns the state machine's result into a service answer.
 func (h *Hashtable) submit(cmd []byte) (models.WriteResult, error) {
-	idx, res, err := h.raft.Submit(cmd)
+	var idx int
+	var res any
+	err := h.withLeader(func() (err error) {
+		idx, res, err = h.raft.Submit(cmd)
+		return err
+	})
 	if err != nil {
 		return models.WriteResult{}, err
 	}

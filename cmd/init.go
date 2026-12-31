@@ -17,9 +17,6 @@ import (
 	"github.com/Bazhenator/raft/internal/transport/httptransport"
 )
 
-// rpcTimeout bounds every HTTP call to another node.
-const rpcTimeout = 100 * time.Millisecond
-
 const usage = `Usage:
   go run ./cmd -local 5
   go run ./cmd -id 1 -cluster "1=127.0.0.1:8001,2=127.0.0.1:8002,3=127.0.0.1:8003"`
@@ -32,13 +29,19 @@ type flags struct {
 	basePort int
 	verbose  bool
 	bind     string
+	public   config.Cluster // -advertise
 	timing   config.Timing
 }
+
+// peerCheckInterval is how often a node checks its connections to the other nodes.
+const peerCheckInterval = 500 * time.Millisecond
 
 // app is one running node: logic + its HTTP server.
 type app struct {
 	node   *raft.Node
 	server *httptransport.Server
+	client *httptransport.Client
+	peers  map[int]string
 }
 
 func mustParseFlags() flags {
@@ -48,12 +51,18 @@ func mustParseFlags() flags {
 	flag.IntVar(&f.local, "local", 0, "starting N nodes in single process (for demo)")
 	flag.IntVar(&f.basePort, "base-port", 8001, "first port for -local")
 	flag.DurationVar(&f.timing.HeartbeatInterval, "heartbeat", 25*time.Millisecond, "leader's heartbeat")
-	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 500*time.Millisecond, "min election timeout")
-	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 1000*time.Millisecond, "max election timeout")
+	flag.DurationVar(&f.timing.ElectionTimeoutMin, "election-min", 1000*time.Millisecond, "min election timeout")
+	flag.DurationVar(&f.timing.ElectionTimeoutMax, "election-max", 2000*time.Millisecond, "max election timeout")
 	flag.BoolVar(&f.verbose, "verbose", false, "each heartbeat logging")
 	flag.StringVar(&f.bind, "bind", "", "host to listen on instead of the node's own; 0.0.0.0 opens the nodes to the local network (demo)")
+	advertise := flag.String("advertise", "", "addresses clients see, if the nodes are behind a proxy: 1=10.0.0.5:9001,2=10.0.0.5:9002,... (used in 307 redirects)")
 	flag.Parse()
 
+	public, err := config.ParseCluster(*advertise)
+	if err != nil {
+		log.Fatalf("-advertise: %v", err)
+	}
+	f.public = public
 	if err := f.timing.Validate(); err != nil {
 		log.Fatal(err)
 	}
@@ -83,7 +92,9 @@ func mustInitCluster(f flags) (config.Cluster, []int) {
 
 // mustInitApps builds every layer for each node and binds its port.
 func mustInitApps(cluster config.Cluster, ids []int, f flags) []app {
-	client := httptransport.NewClient(rpcTimeout)
+	// Half of the election timeout: enough for a slow network (a proxy, Wi-Fi), and a lost
+	// request is still repeated before the peer starts an election.
+	client := httptransport.NewClient(f.timing.ElectionTimeoutMin / 2)
 
 	apps := make([]app, 0, len(ids))
 	for _, id := range ids {
@@ -101,12 +112,14 @@ func mustInitApps(cluster config.Cluster, ids []int, f flags) []app {
 			ID:     id,
 			Listen: listenAddr(cfg.Addr, f.bind),
 			Nodes:  cluster,
+
+			Advertise: f.public,
 		}, node, hashtable, logger)
 
 		if err := server.Start(); err != nil {
 			log.Fatalf("Failed to start node %d: %v", id, err)
 		}
-		apps = append(apps, app{node: node, server: server})
+		apps = append(apps, app{node: node, server: server, client: client, peers: cfg.Peers})
 	}
 	return apps
 }

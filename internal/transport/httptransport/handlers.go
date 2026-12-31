@@ -13,6 +13,8 @@ type handlers struct {
 	node Node
 	ht   Hashtable
 	docs *apiDocs // Swagger UI and the OpenAPI spec
+
+	advertise map[int]string // see ServerConfig.Advertise
 }
 
 func (h *handlers) routes() http.Handler {

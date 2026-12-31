@@ -19,6 +19,15 @@ import (
 // replication is lazy, so the leader acts only on the next tick of its loop (see heartbeat.go).
 const clientTimeout = 2 * time.Second
 
+// minCommandBytesPerSecond is the slowest replication for which a large command is still
+// waited for: over Wi-Fi and a proxy a value of several megabytes needs more than clientTimeout.
+const minCommandBytesPerSecond = 1 << 20
+
+// submitTimeoutLocked is clientTimeoutLocked plus time to replicate size bytes of a command.
+func (n *Node) submitTimeoutLocked(size int) time.Duration {
+	return n.clientTimeoutLocked() + time.Duration(size)*time.Second/minCommandBytesPerSecond
+}
+
 func (n *Node) clientTimeoutLocked() time.Duration {
 	return clientTimeout + 2*n.cfg.HeartbeatInterval
 }
@@ -61,7 +70,7 @@ func (n *Node) Submit(command []byte) (int, any, error) {
 	w := waiter{term: term, ch: make(chan applied, 1)}
 	n.waiters[idx] = w
 	n.logf("client command %s -> log index %d (term %d), waiting for the replication loop", short(command), idx, term)
-	timeout := n.clientTimeoutLocked()
+	timeout := n.submitTimeoutLocked(len(command))
 	n.mu.Unlock()
 
 	select {

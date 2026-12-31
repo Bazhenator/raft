@@ -109,6 +109,10 @@ func (h *handlers) clientError(w http.ResponseWriter, r *http.Request, err error
 	var notLeader *raft.NotLeaderError
 	switch {
 	case errors.As(err, &notLeader) && notLeader.Known():
+		if public, ok := h.advertise[notLeader.LeaderID]; ok {
+			redirect(w, "http://"+public+r.URL.RequestURI())
+			return
+		}
 		redirectToLeader(w, r, notLeader.LeaderAddr)
 	case errors.As(err, &notLeader), errors.Is(err, raft.ErrNodeDown):
 		writeError(w, http.StatusServiceUnavailable, codeLeaderUnknown)
@@ -147,7 +151,10 @@ func redirectToLeader(w http.ResponseWriter, r *http.Request, leaderAddr string)
 			host = reqHost
 		}
 	}
-	loc := "http://" + net.JoinHostPort(strings.Trim(host, "[]"), port) + r.URL.RequestURI()
+	redirect(w, "http://"+net.JoinHostPort(strings.Trim(host, "[]"), port)+r.URL.RequestURI())
+}
+
+func redirect(w http.ResponseWriter, loc string) {
 	w.Header().Set("Location", loc)
 	writeDetail(w, http.StatusTemporaryRedirect, "not a leader, redirect to the leader: "+loc)
 }
